@@ -197,3 +197,47 @@ def test_validation_handoff_expires_and_prunes_older_origins(hass, snapshot, mon
     monkeypatch.setattr("custom_components.buderus_rc30.coordinator.monotonic", lambda: 161)
     async_remember_validated_schedule(hass, "http://other.example", "test-key", snapshot)
     assert list(hass.data["buderus_rc30_validated_schedule"]) == ["http://other.example"]
+
+
+async def test_program_selection_keeps_independent_caches_and_requires_explicit_capability(
+    hass, config_entry, mock_poll, snapshot
+):
+    """The first bank-two read is cached; switching back never queries bank one again."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    first = config_entry.runtime_data
+    with pytest.raises(SaveError, match="unsupported_program"):
+        await first.async_select_program("own 2")
+    first.client.async_supports_own2 = AsyncMock(return_value=True)
+    await first.async_detect_programs()
+    mock_poll.assert_awaited_once()
+    assert config_entry.options["supports_own2"] is True
+    second_snapshot = replace(snapshot, schedule_program="own 2", active_program="own 1")
+    mock_poll.reset_mock()
+    mock_poll.return_value = second_snapshot
+    await first.async_select_program("own 2")
+    second = config_entry.runtime_data
+    assert second.schedule_program == "own 2"
+    assert second.data == second_snapshot
+    mock_poll.assert_awaited_once_with(fresh=True)
+    assert second.cache is not first.cache
+    mock_poll.reset_mock()
+    mock_poll.side_effect = AssertionError("Existing bank caches must avoid bus reads")
+    await second.async_select_program("own 1")
+    assert config_entry.runtime_data.data == snapshot
+    await config_entry.runtime_data.async_select_program("own 2")
+    assert config_entry.runtime_data.data == second_snapshot
+    mock_poll.assert_not_awaited()
+
+
+async def test_pending_recovery_prevents_bank_selection(hass, config_entry, mock_poll):
+    """An outstanding backup cannot be restored into a different schedule bank."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    coordinator.supports_own2 = True
+    coordinator.writer.record["state"] = "failed"
+    with pytest.raises(SaveError, match="recovery_required"):
+        await coordinator.async_select_program("own 2")
+    assert coordinator.schedule_program == "own 1"
+    assert "schedule_program" not in config_entry.options

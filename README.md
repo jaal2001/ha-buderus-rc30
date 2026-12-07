@@ -1,8 +1,8 @@
-# Buderus RC30 Schedule — v0.6.2
+# Buderus RC30 Schedule — v0.7.0
 
-Home Assistant custom integration for the **HC1, own 1** switching schedule
+Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
-verified saves of the **42 physical slots (00–41)**. It never changes the selected
+verified saves of **42 physical slots (00–41) per program bank**. It never changes the selected
 program, temperatures or operating modes. Version 0.6 uses a persistent last-read
 plan and performs no periodic schedule polling.
 
@@ -68,7 +68,8 @@ The schedule sensor includes `heating_circuit`, `schedule_program`, `active_prog
 `capacity`, `free_slots`, `verified_at`, `slots`, local `save_status`, `schedule_source`,
 `refresh_error`, `cache_error`, `refreshing` and `automatic_polling: false`. Each slot has `slot` (two-digit
 physical index), `occupied`, `day`, `time` and `mode`. Empty slots use `null` for
-day/time/mode. The schedule always describes **own 1**, even if the active program
+day/time/mode. `supports_own2` reports the explicit capability check. The schedule
+describes the selected bank (`schedule_program`: **own 1** or **own 2**), even if the active program
 is something else. It must not be interpreted as the active heating schedule in
 that case. Counts are calculated; 38 occupied slots are an example, not a constant.
 
@@ -87,6 +88,52 @@ with exact heating time ranges. The card uses the existing sensor attributes;
 reading the overview causes no gateway requests. Only explicit Save/restore actions
 use authenticated Home Assistant WebSocket commands carrying entity IDs and slots,
 without gateway hostnames or API keys. Progress queries read local state only.
+
+### Language
+
+The card and its visual editor support **German and English**. By default they
+follow the Home Assistant user interface language; unsupported languages fall
+back to English. Select **Language / Sprache** in the visual card editor to
+choose explicitly, or configure:
+
+```yaml
+type: custom:buderus-rc30-schedule-card
+language: en  # auto (default), de, or en
+```
+
+Dates and weekdays follow the selected language. User-defined titles and values
+reported by EMS-ESP are never translated. The integration's config flow and
+sensor names already use Home Assistant's `translations/de.json` and `en.json`.
+The card's bundled catalogs are in `www/localization.js`. To add a language, add
+its locale key and source-text translations to `translations` there; the visual
+selector lists those keys automatically. Static UI fragments are translated
+before inserting dynamic values, without modifying user data or loading external
+scripts. Missing entries retain their source text. Add matching backend JSON
+translations when contributing a complete new language.
+
+### Program banks: own 1 / own 2
+
+As an administrator, click **Programme prüfen / Check programs** once. This reads
+only metadata for `/api/thermostat/hc1/switchtime2`, without selecting a slot or
+requesting a schedule from the bus. A second bank is offered only when that
+endpoint identifies an HC1 string command that is both readable and writable.
+An absent `value` does not mean the bank is unsupported. Some RC30 variants expose
+only own 1; the own 2 enum entry alone is not sufficient evidence.
+
+The supported EMS-ESP RC30_N/RC35 switchtime2 implementation uses a separate timer
+telegram and the same slot indexes **00–41**. Each bank has an independent 42-slot
+capacity. Selecting **own 1 / own 2** chooses the bank displayed and edited by
+this integration entry, including other cards using its sensor. **It does not
+activate a heating program**: the integration never POSTs to `program`.
+
+The first selection of an uncached bank performs one full verified read and may
+take up to three minutes. Each bank is cached independently; subsequent selections
+and restarts reuse its stored plan without polling. A pending local draft asks
+for discard confirmation before switching. Drafts in another card are paused
+when their bank no longer matches. Saves, refreshes and restores carry and verify
+bank identity, so an old browser cannot write its draft to another bank. Pending
+recovery blocks bank changes until resolved; restores use their recorded bank.
+Use **Aktualisieren / Refresh** when a fresh active-program report is needed.
 
 ### Upgrade and automatic card registration (v0.4.1+)
 
@@ -132,7 +179,7 @@ into `/config/www`, and no resource URL needs to be maintained manually.
   The current-time line remains visible in today's row while editing a draft;
   the draft label still identifies the displayed periods as unsaved changes.
 - If another program was active at the last read, a warning identifies it while the card continues
-  to show **own 1**. It does not infer the heating periods of another program.
+  to show the selected schedule bank. It does not infer the heating periods of another program.
 - Unavailable or invalid sensor data hides the timelines. A stored plan remains
   viewable and editable regardless of age, with its original verification timestamp.
   The clock marker indicates the current time on that plan, not verified live operation.
@@ -166,8 +213,15 @@ move through the week; a dot identifies days with applied, unsaved changes.
 - Applied changes retain the selected day and dialog scroll position. **Wochenvorschau**
   closes the dialog while preserving the applied draft for inspection in the
   original week view. Clicking another day opens its editor.
+- **Tag kopieren …** copies the selected day to one or more chosen target days.
+  **Mo–Fr** and **Alle anderen Tage** are shortcuts. Apply replaces the complete
+  heating/setback plan of those target days in one local action; one Undo reverses
+  the entire copy. The source and unselected days stay unchanged. The final plan,
+  including midnight boundaries, must fit in 42 slots; otherwise nothing is copied.
 - **Cancel**, the close button and Escape warn before discarding pending input
-  or applied changes. Switching day/range also protects unconfirmed form input.
+  or applied changes. These confirmations open as a **separate modal dialog above
+  the editor**, retaining its scroll position. Escape in that confirmation keeps
+  editing. Switching day/range also protects unconfirmed form input.
 - **Save** transfers the entire applied weekly draft after a final confirmation.
   It is enabled only for Home Assistant administrators, with confirmed changes,
   valid source data and no unresolved recovery. Unapplied form input must first
@@ -179,14 +233,15 @@ its necessary physical switching points and, when required, a midnight transitio
 that preserves the following day's original starting mode. A range crossing
 midnight is shown as portions on its two days; edit those days separately.
 
-Starting/editing requires a valid stored plan whose last reported program is `own 1`.
+Starting/editing requires a valid stored plan for the selected schedule bank.
+An inactive bank can be edited without activating it.
 Unavailable or malformed data pauses edits while retaining the draft. Age alone does
 not block editing: Save always checks the live controller before writing. Source changes require
 restarting the draft; a new poll timestamp with identical slots is accepted.
 The existing non-atomic firmware snapshot limitation still applies.
 
 Drafts exist only in the current card instance. They are not written to Home
-Assistant storage or the gateway. Cancel provides an explicit in-card warning;
+Assistant storage or the gateway. Cancel opens a separate modal confirmation above the day editor;
 the card also requests the browser's standard unload warning, which a browser
 may suppress and which Home Assistant navigation may not trigger. Card recreation,
 page reload or navigation can discard the in-memory draft. It is not a backup.
@@ -207,11 +262,12 @@ the browser after installing an update.
 The normal Save path is deliberately limited to **one complete read before
 writing, changed-slot writes, and one complete read afterward**:
 
-1. Read all 42 slots and verify that `own 1` is still active and the slots match
-   the draft baseline. A conflict stops the save before any mutation.
+1. Read all 42 slots of the selected bank and verify that its identity and active
+   program still match the latest verified snapshot and its slots match the draft baseline. A conflict stops the save before any mutation.
 2. Atomically save the fallback and intended target in Home Assistant's private
    `.storage/buderus_rc30_save_<config_entry_id>` file before the first write.
-   This journal contains schedule data and operation metadata, never credentials.
+   This journal contains schedule data, the explicit bank identity and operation
+   metadata, never credentials. Legacy backups without a bank belong to own 1.
 3. POST only changed physical slots using `NN day HH:MM on|off`, or `NN not_set`
    for a cleared slot. Slot numbers never shift; cleared slots are sent last.
    Commands are paced by 0.5 seconds, without additional verification requests

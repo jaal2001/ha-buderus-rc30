@@ -1,3 +1,10 @@
+import {
+  localizedTemplate,
+  resolveLanguage,
+  translate,
+  translations,
+} from "./localization.js?v=0.7.0";
+
 /** RC30 week view and local drafts. No services, API calls or external dependencies. */
 
 const DAYS = ["mo", "tu", "we", "th", "fr", "sa", "su"];
@@ -18,7 +25,7 @@ const TAG = "buderus-rc30-schedule-card";
 export function buildWeek(attributes, state) {
   if (
     attributes.heating_circuit !== 1 ||
-    attributes.schedule_program !== "own 1" ||
+    !["own 1", "own 2"].includes(attributes.schedule_program) ||
     attributes.capacity !== 42 || !Array.isArray(attributes.slots) ||
     attributes.slots.length !== 42
   ) {
@@ -108,7 +115,7 @@ export function resolveEntity(states, configured) {
   if (configured) return configured;
   const matches = Object.entries(states).filter(([id, entity]) =>
     id.startsWith("sensor.") &&
-    entity.attributes?.schedule_program === "own 1" &&
+    ["own 1", "own 2"].includes(entity.attributes?.schedule_program) &&
     entity.attributes?.heating_circuit === 1 &&
     Array.isArray(entity.attributes?.slots)
   ).map(([id]) => id);
@@ -148,11 +155,12 @@ export function formatMinute(value) {
 
 /** Ignore poll timestamps when detecting changes to the actual source schedule. */
 export function scheduleFingerprint(attributes) {
-  return JSON.stringify(
+  return JSON.stringify([
+    attributes.schedule_program,
     [...attributes.slots].sort((a, b) => Number(a.slot) - Number(b.slot)).map((
       { slot, occupied, day, time, mode },
     ) => [slot, occupied, day, time, mode]),
-  );
+  ]);
 }
 
 export function createDraft(attributes, state) {
@@ -389,6 +397,101 @@ function rebuildDayPeriods(draft, dayIndex, merged) {
   return result;
 }
 
+/** Copy a complete day to several targets atomically within the shared 42 slots. */
+export function copyDraftDay(draft, source, targets) {
+  const validDay = (day) => Number.isInteger(day) && day >= 0 && day < 7;
+  if (
+    !validDay(source) || !Array.isArray(targets) || !targets.length ||
+    targets.some((day) => !validDay(day) || day === source) ||
+    new Set(targets).size !== targets.length
+  ) throw new Error("Bitte gültige Zieltage auswählen.");
+  const attrs = draftAttributes(draft);
+  if (!buildWeek(attrs, String(42 - attrs.free_slots)).days.length) {
+    throw new Error("Zuerst einen Tagesplan anlegen.");
+  }
+  const days = DAYS.map((_, day) => dayHeatingPeriods(draft, day));
+  if (
+    targets.every((day) =>
+      JSON.stringify(days[day]) === JSON.stringify(days[source])
+    )
+  ) return draft;
+  const wanted = days.map((periods, day) =>
+    structuredClone(targets.includes(day) ? days[source] : periods)
+  );
+  const desired = new Map();
+  for (let day = 0; day < 7; day++) {
+    const periods = wanted[day];
+    const first = periods[0]?.start === 0 ? "on" : "off";
+    const previous = wanted[(day + 6) % 7].at(-1)?.end === DAY_MINUTES
+      ? "on"
+      : "off";
+    if (first !== previous) desired.set(day * DAY_MINUTES, first);
+    for (const period of periods) {
+      if (period.start > 0) desired.set(day * DAY_MINUTES + period.start, "on");
+      if (period.end < DAY_MINUTES) {
+        desired.set(day * DAY_MINUTES + period.end, "off");
+      }
+    }
+  }
+  if (!desired.size) desired.set(0, wanted[0][0]?.start === 0 ? "on" : "off");
+  const minuteOf = (slot) => {
+    const [hour, minute] = slot.time.split(":").map(Number);
+    return (DAYS.indexOf(slot.day) * DAY_MINUTES + hour * 60 + minute) %
+      WEEK_MINUTES;
+  };
+  const boundaries = new Set(
+    targets.map((day) => ((day + 1) % 7) * DAY_MINUTES),
+  );
+  const slots = draft.slots.map((slot) => {
+    if (!slot.occupied) return { ...slot };
+    const minute = minuteOf(slot);
+    if (
+      (targets.includes(Math.floor(minute / DAY_MINUTES)) ||
+        boundaries.has(minute)) && desired.get(minute) !== slot.mode
+    ) {
+      return {
+        slot: slot.slot,
+        occupied: false,
+        day: null,
+        time: null,
+        mode: null,
+      };
+    }
+    return { ...slot };
+  });
+  const missing = [...desired].filter(([minute, mode]) =>
+    !slots.some((slot) =>
+      slot.occupied && minuteOf(slot) === minute && slot.mode === mode
+    )
+  );
+  const empty = slots.filter((slot) => !slot.occupied).sort((a, b) =>
+    Number(a.slot) - Number(b.slot)
+  );
+  if (missing.length > empty.length) {
+    throw new Error(
+      "Das Kopieren würde die Grenze von 42 Schaltpunkten überschreiten. Bitte weniger Zieltage auswählen oder zuerst Zeiträume entfernen.",
+    );
+  }
+  missing.forEach(([minute, mode], index) =>
+    Object.assign(empty[index], {
+      occupied: true,
+      day: DAYS[Math.floor(minute / DAY_MINUTES)],
+      time: formatMinute(minute % DAY_MINUTES),
+      mode,
+    })
+  );
+  const result = { ...draft, slots };
+  const after = draftAttributes(result);
+  buildWeek(after, String(42 - after.free_slots));
+  if (
+    DAYS.some((_, day) =>
+      JSON.stringify(dayHeatingPeriods(result, day)) !==
+        JSON.stringify(wanted[day])
+    )
+  ) throw new Error("Die Tageskopie würde unerwartete Zeiten verändern.");
+  return result;
+}
+
 export function draftChanges(draft) {
   return draft.slots.flatMap((slot) => {
     const before = draft.base.slots.find((original) =>
@@ -420,9 +523,6 @@ export function draftBlockReason(entity, draft, now = Date.now()) {
     !Number.isFinite(verified) || verified > now + 300_000
   ) {
     return "Ein aktueller verifizierter Abruf wird benötigt. Der Entwurf bleibt erhalten.";
-  }
-  if (entity.attributes.active_program !== "own 1") {
-    return "own 1 ist derzeit nicht aktiv. Die Bearbeitung ist pausiert.";
   }
   if (draft && scheduleFingerprint(entity.attributes) !== draft.fingerprint) {
     return "Das Heizungsprogramm hat sich seit Entwurfsbeginn geändert. Bitte den Entwurf verwerfen und neu beginnen.";
@@ -512,6 +612,8 @@ const CSS = `
   .day-dialog { width:min(740px,calc(100vw - 32px)); max-height:calc(100dvh - 32px);
     padding:0; border:1px solid var(--divider-color,#dfe5e9); border-radius:22px;
     background:var(--ha-card-background,var(--card-background-color,#fff)); color:var(--primary-text-color,#20262b); }
+  .confirmation-dialog { width:min(440px,calc(100vw - 32px)); padding:22px; border:1px solid var(--divider-color,#dfe5e9); border-radius:18px; background:var(--card-background-color,#fff); color:var(--primary-text-color,#20262b); }
+  .confirmation-dialog::backdrop { background:rgba(0,0,0,.5); }
   .day-dialog::backdrop { background:rgba(0,0,0,.4); }
   .dialog-shell { display:flex; flex-direction:column; max-height:calc(100dvh - 36px); }
   .dialog-header { padding:20px 24px 12px; display:flex; justify-content:space-between; align-items:center; gap:12px; }
@@ -546,9 +648,19 @@ const CSS = `
 
 // The fallback base lets the data functions run in a DOM-free test environment.
 const ElementBase = globalThis.HTMLElement ?? class {};
-const CARD_VERSION = "0.6.2";
+const CARD_VERSION = "0.7.0";
 
 export class BuderusRc30ScheduleCard extends ElementBase {
+  _language() {
+    return resolveLanguage(this._config?.language, this._hass?.language);
+  }
+  _t(text) {
+    return translate(text, this._language());
+  }
+  _l(strings, ...values) {
+    return localizedTemplate(this._language(), strings, ...values);
+  }
+
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -574,6 +686,21 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       this._handleAction("day", String(day));
     });
     this.shadowRoot.addEventListener("input", (event) => {
+      if (
+        event.target.dataset.copyDay !== undefined && this._copyForm &&
+        !this._operationLocked()
+      ) {
+        const day = Number(event.target.dataset.copyDay);
+        this._copyForm.targets = event.target.checked
+          ? [...new Set([...this._copyForm.targets, day])]
+          : this._copyForm.targets.filter((target) => target !== day);
+        this._render();
+        return;
+      }
+      if (event.target.dataset.scheduleProgram !== undefined) {
+        this._requestProgram(event.target.value);
+        return;
+      }
       const field = event.target.dataset.pointField;
       if (field && this._pointForm && !this._operationLocked()) {
         this._pointForm[field] = event.target.value;
@@ -603,14 +730,16 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         ) {
           button.disabled = Boolean(reason);
           button.title = reason ??
-            "Alle bestätigten Änderungen an die Heizung übertragen";
+            this._t("Alle bestätigten Änderungen an die Heizung übertragen");
         }
         for (
           const hint
             of this.shadowRoot.querySelectorAll?.("[data-save-hint]") ?? []
         ) {
-          hint.textContent = `${
-            reason ? `Save gesperrt: ${reason}` : "Bereit zum Speichern."
+          hint.textContent = this._l`${
+            reason
+              ? this._l`Save gesperrt: ${reason}`
+              : this._t("Bereit zum Speichern.")
           } · Karte ${CARD_VERSION}`;
         }
       }
@@ -620,6 +749,11 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       this._applyPoint();
     });
     this.shadowRoot.addEventListener("cancel", (event) => {
+      if (event.target.matches?.("dialog.confirmation-dialog")) {
+        event.preventDefault();
+        this._handleAction(this._confirmDiscard ? "keep" : "keep-point");
+        return;
+      }
       if (!event.target.matches?.("dialog.day-dialog")) return;
       event.preventDefault();
       this._handleAction("discard");
@@ -637,7 +771,9 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       config.entity !== this._config?.entity
     ) {
       throw new Error(
-        "Bitte den Entwurf verwerfen, bevor der Sensor gewechselt wird.",
+        this._t(
+          "Bitte den Entwurf verwerfen, bevor der Sensor gewechselt wird.",
+        ),
       );
     }
     if (
@@ -645,10 +781,17 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       (typeof config.entity !== "string" ||
         !config.entity.startsWith("sensor."))
     ) {
-      throw new Error("Bitte einen RC30-Programmsensor auswählen.");
+      throw new Error(this._t("Bitte einen RC30-Programmsensor auswählen."));
     }
     if (config.title !== undefined && typeof config.title !== "string") {
-      throw new Error("Der Titel muss Text sein.");
+      throw new Error(this._t("Der Titel muss Text sein."));
+    }
+    if (
+      config.language !== undefined &&
+      config.language !== "auto" &&
+      !Object.hasOwn(translations, config.language)
+    ) {
+      throw new Error("Unsupported card language");
     }
     this._config = { ...config };
     this._render();
@@ -663,7 +806,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       this._entity &&
       previous?.states[this._entity] === hass.states[this._entity] &&
       previous?.config?.time_zone === hass.config?.time_zone &&
-      previous?.user === hass.user
+      previous?.user === hass.user && previous?.language === hass.language
     ) return;
     this._render();
     if (this._statusEntity !== this._entity) void this._refreshSaveStatus();
@@ -716,19 +859,25 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       this._entity = resolved;
       const entity = this._hass.states[this._entity];
       if (!entity) {
-        throw new Error("Der ausgewählte Sensor wurde nicht gefunden.");
+        throw new Error(
+          this._t("Der ausgewählte Sensor wurde nicht gefunden."),
+        );
       }
       if (["unavailable", "unknown"].includes(entity.state)) {
         throw new Error(
-          "Programmdaten sind derzeit nicht verfügbar. Bitte die Integration prüfen.",
+          this._t(
+            "Programmdaten sind derzeit nicht verfügbar. Bitte die Integration prüfen.",
+          ),
         );
       }
       const liveWeek = buildWeek(entity.attributes, entity.state);
       const blocked = this._draft && this._draftEntity !== this._entity
-        ? "Der Programmsensor hat gewechselt. Bitte den Entwurf verwerfen."
+        ? this._t(
+          "Der Programmsensor hat gewechselt. Bitte den Entwurf verwerfen.",
+        )
         : draftBlockReason(entity, this._draft);
       dialogBlocked = this._operationLocked()
-        ? "Speicherung läuft. Bitte warten."
+        ? this._t("Speicherung läuft. Bitte warten.")
         : blocked;
       const preview = this._draft ? draftAttributes(this._draft) : null;
       const week = preview
@@ -736,11 +885,11 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         : liveWeek;
       const verified = new Date(entity.attributes.verified_at);
       if (!Number.isFinite(verified.getTime())) {
-        throw new Error("Der Zeitstempel des Abrufs fehlt.");
+        throw new Error(this._t("Der Zeitstempel des Abrufs fehlt."));
       }
       const zone = this._hass.config?.time_zone ?? "Europe/Berlin";
       const clock = localClock(new Date(), zone);
-      const stamp = new Intl.DateTimeFormat("de-DE", {
+      const stamp = new Intl.DateTimeFormat(this._language(), {
         timeZone: zone,
         day: "2-digit",
         month: "2-digit",
@@ -748,80 +897,97 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         minute: "2-digit",
       }).format(verified);
       const active = entity.attributes.active_program;
+      const program = entity.attributes.schedule_program;
       const warnings = [];
       if (this._draft && !this._operationLocked()) {
         warnings.push(
-          "Entwurfsvorschau – Änderungen sind nur in dieser Karte vorgemerkt. Das Heizungsprogramm bleibt unverändert.",
+          this._t(
+            "Entwurfsvorschau – Änderungen sind nur in dieser Karte vorgemerkt. Das Heizungsprogramm bleibt unverändert.",
+          ),
         );
-        if (blocked) warnings.push(escapeHtml(blocked));
+        if (blocked) warnings.push(escapeHtml(this._t(blocked)));
       }
-      if (active !== "own 1") {
+      if (active !== program) {
         warnings.push(
-          `Angezeigt wird own 1. Zuletzt gemeldetes aktives Programm: ${
+          this
+            ._l`Angezeigt wird ${program}. Zuletzt gemeldetes aktives Programm: ${
             escapeHtml(active ?? "unbekannt")
           }.`,
         );
       }
       warnings.push(
         entity.attributes.automatic_polling === false
-          ? "Gespeicherter Wochenplan. Keine automatischen Abfragen. Änderungen direkt am RC30 werden erst beim Aktualisieren erkannt; vor Save wird frisch gelesen."
-          : "Nach dem Update Home Assistant neu starten. Das Abschalten automatischer Abfragen wurde vom Backend noch nicht bestätigt.",
+          ? this._t(
+            "Gespeicherter Wochenplan. Keine automatischen Abfragen. Änderungen direkt am RC30 werden erst beim Aktualisieren erkannt; vor Save wird frisch gelesen.",
+          )
+          : this._t(
+            "Nach dem Update Home Assistant neu starten. Das Abschalten automatischer Abfragen wurde vom Backend noch nicht bestätigt.",
+          ),
       );
       if (entity.attributes.refresh_error) {
         warnings.push(
-          "Der letzte Abruf oder die Abschlussprüfung ist fehlgeschlagen. Angezeigt wird weiterhin der letzte vollständig gelesene Stand.",
+          this._t(
+            "Der letzte Abruf oder die Abschlussprüfung ist fehlgeschlagen. Angezeigt wird weiterhin der letzte vollständig gelesene Stand.",
+          ),
         );
       }
       if (entity.attributes.cache_error) {
         warnings.push(
-          "Der Plan konnte nicht dauerhaft gespeichert werden. Nach einem Neustart kann der gespeicherte Stand älter sein.",
+          this._t(
+            "Der Plan konnte nicht dauerhaft gespeichert werden. Nach einem Neustart kann der gespeicherte Stand älter sein.",
+          ),
         );
       }
-      content = `
+      content = this._l`
         <div class="meta"><span>${
         escapeHtml(
-          active === "own 1"
-            ? "Zuletzt own 1 aktiv"
-            : "own 1 · gespeichertes Programm",
+          active === program
+            ? this._l`Zuletzt ${program} aktiv`
+            : this._l`${program} · gespeichertes Programm`,
         )
       }</span>
           <span>Zuletzt geprüft ${escapeHtml(stamp)}</span></div>
         ${
         warnings.map((warning) =>
-          `<p class="notice" role="status">${warning}</p>`
+          this._l`<p class="notice" role="status">${warning}</p>`
         ).join("")
       }
         ${
-        week.days.length
-          ? this._weekMarkup(week, clock)
-          : '<p class="notice">Keine Schaltpunkte vorhanden. Daraus lässt sich keine Heizphase ableiten.</p>'
+        week.days.length ? this._weekMarkup(week, clock) : this._t(
+          '<p class="notice">Keine Schaltpunkte vorhanden. Daraus lässt sich keine Heizphase ableiten.</p>',
+        )
       }
         <div class="footer"><span>${week.occupied} / 42 Slots belegt · ${
         42 - week.occupied
       } frei</span>
           <span>Zeitzone ${escapeHtml(zone)}</span></div>
           ${
-        this._draft
-          ? this._draftPanel(blocked)
-          : `<div class="toolbar"><button class="action" type="button" data-action="start" ${
-            blocked ? "disabled" : ""
-          }>Heizzeiten bearbeiten</button></div>${
-            blocked ? `<p class="hint">${escapeHtml(blocked)}</p>` : ""
-          }`
+        this._draft ? this._draftPanel(blocked) : this
+          ._l`<div class="toolbar"><button class="action" type="button" data-action="start" ${
+          blocked ? "disabled" : ""
+        }>Heizzeiten bearbeiten</button></div>${
+          blocked
+            ? this._l`<p class="hint">${escapeHtml(this._t(blocked))}</p>`
+            : ""
+        }`
       }`;
     } catch (error) {
-      dialogBlocked =
-        "Live-Daten fehlen. Die Bearbeitung ist pausiert; dein Entwurf bleibt erhalten.";
-      content = `<p class="error" role="alert">${
-        escapeHtml(error.message)
+      dialogBlocked = this._t(
+        "Live-Daten fehlen. Die Bearbeitung ist pausiert; dein Entwurf bleibt erhalten.",
+      );
+      content = this._l`<p class="error" role="alert">${
+        escapeHtml(this._t(error.message))
       }</p>${
         this._draft
           ? this._draftPanel(
-            "Live-Daten fehlen. Die Bearbeitung ist pausiert; dein Entwurf bleibt erhalten.",
+            this._t(
+              "Live-Daten fehlen. Die Bearbeitung ist pausiert; dein Entwurf bleibt erhalten.",
+            ),
           )
           : ""
       }`;
     }
+    const focusedCopyDay = this.shadowRoot.activeElement?.dataset.copyDay;
     const focusedDay = this.shadowRoot.activeElement?.dataset.day;
     const focusedField = this.shadowRoot.activeElement?.dataset.pointField;
     const bodyScroll =
@@ -829,25 +995,24 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     const confirmation = Boolean(
       this._confirmDiscard || this._confirmPointCancel,
     );
-    if (confirmation && !this._wasConfirming) this._warningScroll = bodyScroll;
     const selectionStart = this.shadowRoot.activeElement?.selectionStart;
     const selectionEnd = this.shadowRoot.activeElement?.selectionEnd;
-    this.shadowRoot.innerHTML =
-      `<style>${CSS}</style><ha-card><div class="body">
+    this.shadowRoot.innerHTML = this
+      ._l`<style>${CSS}</style><ha-card><div class="body">
       <p class="eyebrow">Buderus RC30 · Heizkreis 1</p>
-      ${this._refreshButton()}
+      ${this._programControls()}${this._refreshButton()}
       <div class="heading"><h2>${
-        escapeHtml(this._config.title ?? "Wochenprogramm")
-      }</h2>
+      escapeHtml(this._config.title ?? this._t("Wochenprogramm"))
+    }</h2>
         <span class="badge">${
-        this._draft ? "Entwurf" : "Wochenübersicht"
-      }</span></div>${content}${
-        this._dialogDay === null ? this._saveMessages() : ""
-      }</div></ha-card>${
-        this._draft && this._dialogDay !== null
-          ? this._dayDialogMarkup(dialogBlocked)
-          : ""
-      }`;
+      this._draft ? this._t("Entwurf") : this._t("Wochenübersicht")
+    }</span></div>${content}${
+      this._dialogDay === null ? this._saveMessages() : ""
+    }</div></ha-card>${
+      this._draft && this._dialogDay !== null
+        ? this._dayDialogMarkup(dialogBlocked)
+        : ""
+    }${confirmation ? this._confirmationMarkup() : ""}`;
     if (this._operationLocked()) {
       for (
         const control
@@ -858,31 +1023,131 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     if (dialog && !dialog.open && this.isConnected) dialog.showModal();
     const dialogBody = this.shadowRoot.querySelector?.(".dialog-body");
     if (dialogBody) {
-      dialogBody.scrollTop = confirmation
+      dialogBody.scrollTop = this._lastDialogDay !== this._dialogDay
         ? 0
-        : this._lastDialogDay !== this._dialogDay
-        ? 0
-        : this._wasConfirming
-        ? this._warningScroll ?? bodyScroll
         : bodyScroll;
     }
     this._lastDialogDay = this._dialogDay;
-    this._wasConfirming = confirmation;
-    if (focusedDay !== undefined) {
-      this.shadowRoot.querySelector(`button[data-day="${Number(focusedDay)}"]`)
+    const confirmDialog = this.shadowRoot.querySelector?.(
+      "dialog.confirmation-dialog",
+    );
+    if (confirmDialog && !confirmDialog.open && this.isConnected) {
+      confirmDialog.showModal();
+    }
+    if (!confirmation && focusedCopyDay !== undefined) {
+      this.shadowRoot.querySelector(
+        this._l`[data-copy-day="${Number(focusedCopyDay)}"]`,
+      )?.focus({ preventScroll: true });
+    }
+    if (!confirmation && focusedDay !== undefined) {
+      this.shadowRoot.querySelector(
+        this._l`button[data-day="${Number(focusedDay)}"]`,
+      )
         ?.focus({ preventScroll: true });
     }
     if (
-      focusedField &&
+      !confirmation && focusedField &&
       ["day", "time", "mode", "from", "to"].includes(focusedField)
     ) {
       const input = this.shadowRoot.querySelector(
-        `[data-point-field="${focusedField}"]`,
+        this._l`[data-point-field="${focusedField}"]`,
       );
       input?.focus({ preventScroll: true });
       if (input?.tagName === "INPUT" && typeof selectionStart === "number") {
         input.setSelectionRange(selectionStart, selectionEnd);
       }
+    }
+  }
+
+  _programControls() {
+    if (!this._admin()) return "";
+    const attrs = this._currentEntity()?.attributes;
+    if (!attrs) return "";
+    const control = attrs.supports_own2 === true
+      ? this._l`<label>Programmspeicher <select data-schedule-program ${
+        this._operationLocked() ? "disabled" : ""
+      }>${
+        ["own 1", "own 2"].map((program) =>
+          this._l`<option value="${program}" ${
+            attrs.schedule_program === program ? "selected" : ""
+          }>${program}</option>`
+        ).join("")
+      }</select></label><p class="hint">Auswahl für diese Einrichtung; aktiviert kein Heizungsprogramm.</p>`
+      : attrs.supports_own2 === false
+      ? ""
+      : this
+        ._l`<button class="action" type="button" data-action="detect-programs" ${
+        this._operationLocked() ? "disabled" : ""
+      }>Programme prüfen</button>`;
+    return this._l`<div class="toolbar">${control}</div>${
+      this._programNotice
+        ? this._l`<p class="notice" role="status">${
+          escapeHtml(this._programNotice)
+        }</p>`
+        : ""
+    }`;
+  }
+
+  async _detectPrograms() {
+    if (!this._admin() || this._operationLocked()) return;
+    this._selecting = true;
+    this._render();
+    try {
+      const result = await this._hass.callWS({
+        type: "buderus_rc30/programs",
+        entity_id: this._entity,
+      });
+      this._programNotice = result.supports_own2
+        ? this._t("Zwei getrennte Programmspeicher mit je 42 Slots verfügbar.")
+        : this._t("Kein zweiter beschreibbarer Programmspeicher verfügbar.");
+    } catch {
+      this._programNotice = this._t(
+        "Programmspeicher konnten nicht geprüft werden. Es wurde kein Programm aktiviert.",
+      );
+    } finally {
+      this._selecting = false;
+      this._render();
+    }
+  }
+
+  _requestProgram(program) {
+    if (
+      !this._admin() || this._operationLocked() ||
+      !["own 1", "own 2"].includes(program) ||
+      program === this._currentEntity()?.attributes.schedule_program
+    ) return;
+    if (this._hasUnsavedChanges()) {
+      this._pendingProgram = program;
+      this._confirmDiscard = true;
+      this._render();
+      return;
+    }
+    this._clearDraft();
+    void this._selectProgram(program);
+  }
+
+  async _selectProgram(program) {
+    this._selecting = true;
+    this._programNotice = null;
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "buderus_rc30/select_program",
+        entity_id: this._entity,
+        schedule_program: program,
+      });
+      this._saveStatus = null;
+      this._statusEntity = null;
+      this._programNotice = this
+        ._l`${program} zum Anzeigen und Bearbeiten ausgewählt. Das aktive Heizungsprogramm bleibt unverändert.`;
+    } catch {
+      this._programNotice = this._t(
+        "Programmspeicher nicht gewechselt. Bitte laufende Vorgänge oder eine ausstehende Wiederherstellung prüfen.",
+      );
+    } finally {
+      this._selecting = false;
+      this._render();
+      void this._refreshSaveStatus();
     }
   }
 
@@ -892,18 +1157,24 @@ export class BuderusRc30ScheduleCard extends ElementBase {
   }
 
   _operationLocked() {
-    return Boolean(this._saving || this._uncertain || this._saveStatus?.busy);
+    return Boolean(
+      this._selecting || this._saving || this._uncertain ||
+        this._saveStatus?.busy,
+    );
   }
 
   _refreshButton() {
     if (!this._admin()) return "";
     const busy = this._refreshing ||
       this._currentEntity()?.attributes.refreshing;
-    return `<div class="toolbar"><button class="action" type="button" data-action="refresh-schedule" ${
+    return this
+      ._l`<div class="toolbar"><button class="action" type="button" data-action="refresh-schedule" ${
       busy || this._operationLocked() ? "disabled" : ""
-    }>${busy ? "Wird aktualisiert …" : "Aktualisieren"}</button></div>${
+    }>${
+      busy ? this._t("Wird aktualisiert …") : this._t("Aktualisieren")
+    }</button></div>${
       this._refreshNotice
-        ? `<p class="notice" role="status">${
+        ? this._l`<p class="notice" role="status">${
           escapeHtml(this._refreshNotice)
         }</p>`
         : ""
@@ -922,13 +1193,16 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       await this._hass.callWS({
         type: "buderus_rc30/refresh",
         entity_id: this._entity,
+        schedule_program: this._currentEntity().attributes.schedule_program,
       });
-      this._refreshNotice =
-        "Der Wochenplan wurde vollständig neu gelesen. Dein Entwurf bleibt erhalten.";
+      this._refreshNotice = this._t(
+        "Der Wochenplan wurde vollständig neu gelesen. Dein Entwurf bleibt erhalten.",
+      );
     } catch {
       // Do not retry a full bus scan automatically after a lost response.
-      this._refreshNotice =
-        "Aktualisierung nicht bestätigt. Der gespeicherte Plan und dein Entwurf bleiben erhalten. Bei einer unterbrochenen Verbindung kann der Abruf in Home Assistant noch laufen.";
+      this._refreshNotice = this._t(
+        "Aktualisierung nicht bestätigt. Der gespeicherte Plan und dein Entwurf bleiben erhalten. Bei einer unterbrochenen Verbindung kann der Abruf in Home Assistant noch laufen.",
+      );
     } finally {
       this._refreshing = false;
       this._render();
@@ -937,60 +1211,88 @@ export class BuderusRc30ScheduleCard extends ElementBase {
 
   _saveBlockReason() {
     if (this._currentEntity()?.attributes.automatic_polling !== false) {
-      return "Nach dem Update Home Assistant neu starten, damit der gespeicherte Plan ohne automatische Abfragen verwendet wird.";
+      return this._t(
+        "Nach dem Update Home Assistant neu starten, damit der gespeicherte Plan ohne automatische Abfragen verwendet wird.",
+      );
     }
     if (this._refreshing || this._currentEntity()?.attributes.refreshing) {
-      return "Der Wochenplan wird gerade neu gelesen.";
+      return this._t("Der Wochenplan wird gerade neu gelesen.");
     }
     if (!this._hass?.user?.is_admin) {
-      return "Speichern erfordert ein Home-Assistant-Administratorkonto.";
+      return this._t(
+        "Speichern erfordert ein Home-Assistant-Administratorkonto.",
+      );
     }
     if (typeof this._hass?.callWS !== "function") {
-      return "Die Verbindung zu Home Assistant fehlt. Bitte die Seite neu laden.";
+      return this._t(
+        "Die Verbindung zu Home Assistant fehlt. Bitte die Seite neu laden.",
+      );
     }
     if (this._operationLocked()) {
-      return "Ein Speichervorgang läuft oder sein Ergebnis ist noch unklar.";
+      return this._t(
+        "Ein Speichervorgang läuft oder sein Ergebnis ist noch unklar.",
+      );
     }
     if (this._statusError === "unknown_command") {
-      return "Der Schreibdienst ist noch nicht geladen. Nach dem Integrationsupdate Home Assistant neu starten.";
+      return this._t(
+        "Der Schreibdienst ist noch nicht geladen. Nach dem Integrationsupdate Home Assistant neu starten.",
+      );
     }
     if (this._statusError === "unauthorized") {
-      return "Home Assistant verweigert den Zugriff auf den Schreibdienst. Bitte mit einem Administratorkonto neu anmelden.";
+      return this._t(
+        "Home Assistant verweigert den Zugriff auf den Schreibdienst. Bitte mit einem Administratorkonto neu anmelden.",
+      );
     }
     if (this._statusError === "wrong_entity") {
-      return "Der ausgewählte Sensor ist kein registrierter RC30-Programmsensor.";
+      return this._t(
+        "Der ausgewählte Sensor ist kein registrierter RC30-Programmsensor.",
+      );
     }
     if (this._statusError === "not_ready") {
-      return "Die RC30-Integration ist noch nicht vollständig geladen.";
+      return this._t(
+        "Die RC30-Integration ist noch nicht vollständig geladen.",
+      );
     }
     if (this._statusError) {
-      return "Der Speicherstatus ist nicht erreichbar. Verbindung prüfen und Status erneut laden.";
+      return this._t(
+        "Der Speicherstatus ist nicht erreichbar. Verbindung prüfen und Status erneut laden.",
+      );
     }
     if (!this._saveStatus || this._statusEntity !== this._entity) {
-      return "Der Speicherstatus wird geladen.";
+      return this._t("Der Speicherstatus wird geladen.");
     }
     if (this._saveStatus.state === "recovery_required") {
-      return "Ein früherer Vorgang benötigt eine Entscheidung zur Wiederherstellung.";
+      return this._t(
+        "Ein früherer Vorgang benötigt eine Entscheidung zur Wiederherstellung.",
+      );
     }
     if (!this._draft) {
-      return "Zuerst eine Heizzeit bearbeiten und mit Apply bestätigen.";
+      return this._t(
+        "Zuerst eine Heizzeit bearbeiten und mit Apply bestätigen.",
+      );
     }
     if (this._pointFormDirty()) {
-      return "Die offene Eingabe zuerst mit Apply bestätigen oder mit Cancel verwerfen.";
+      return this._t(
+        "Die offene Eingabe zuerst mit Apply bestätigen oder mit Cancel verwerfen.",
+      );
     }
     if (this._confirmDiscard || this._confirmPointCancel) {
-      return "Zuerst die offene Rückfrage beantworten.";
+      return this._t("Zuerst die offene Rückfrage beantworten.");
     }
     if (this._draftEntity !== this._entity) {
-      return "Der Programmsensor hat gewechselt. Bitte den Entwurf neu beginnen.";
+      return this._t(
+        "Der Programmsensor hat gewechselt. Bitte den Entwurf neu beginnen.",
+      );
     }
     const source = draftBlockReason(this._currentEntity(), this._draft);
-    if (source) return source;
+    if (source) return this._t(source);
     if (!this._draft.slots.some((slot) => slot.occupied)) {
-      return "Ein vollständig leeres Programm wird nicht übertragen.";
+      return this._t("Ein vollständig leeres Programm wird nicht übertragen.");
     }
     if (!draftChanges(this._draft).length) {
-      return "Keine geänderten Schaltpunkte. Eine Änderung zuerst mit Apply bestätigen.";
+      return this._t(
+        "Keine geänderten Schaltpunkte. Eine Änderung zuerst mit Apply bestätigen.",
+      );
     }
     return null;
   }
@@ -1001,26 +1303,30 @@ export class BuderusRc30ScheduleCard extends ElementBase {
 
   _saveButton() {
     const reason = this._saveBlockReason();
-    return `<button class="action primary" type="button" data-action="save" ${
+    return this
+      ._l`<button class="action primary" type="button" data-action="save" ${
       reason ? "disabled" : ""
     } title="${
       escapeHtml(
-        reason ?? "Alle bestätigten Änderungen an die Heizung übertragen",
+        reason ??
+          this._t("Alle bestätigten Änderungen an die Heizung übertragen"),
       )
     }">Save</button>`;
   }
 
   _saveHint() {
     const reason = this._saveBlockReason();
-    return `<p class="dialog-status" data-save-hint role="status">${
+    return this._l`<p class="dialog-status" data-save-hint role="status">${
       escapeHtml(
-        reason
-          ? `Save gesperrt: ${reason}`
-          : "Bereit zum Speichern. Apply bleibt lokal; Save überträgt den Wochenentwurf.",
+        reason ? this._l`Save gesperrt: ${reason}` : this._t(
+          "Bereit zum Speichern. Apply bleibt lokal; Save überträgt den Wochenentwurf.",
+        ),
       )
     } · Karte ${CARD_VERSION}</p>${
       this._admin() && this._statusError
-        ? '<button class="action" type="button" data-action="refresh-status">Speicherstatus erneut laden</button>'
+        ? this._t(
+          '<button class="action" type="button" data-action="refresh-status">Speicherstatus erneut laden</button>',
+        )
         : ""
     }`;
   }
@@ -1028,59 +1334,80 @@ export class BuderusRc30ScheduleCard extends ElementBase {
   _saveMessages() {
     const status = this._saveStatus;
     const errors = {
-      source_changed:
+      source_changed: this._t(
         "Das Programm wurde inzwischen geändert. Bitte den Entwurf verwerfen und auf der aktuellen Grundlage neu bearbeiten.",
-      program_changed:
-        "own 1 ist nicht mehr aktiv. Es wird nichts weiter geschrieben.",
-      backup_failed:
+      ),
+      program_changed: this._t(
+        "Das aktive Programm oder der Programmspeicher hat sich geändert. Bitte aktualisieren. Es wird nichts weiter geschrieben.",
+      ),
+      backup_failed: this._t(
         "Die Sicherung konnte nicht zuverlässig gespeichert werden.",
-      backup_invalid:
+      ),
+      backup_invalid: this._t(
         "Die Sicherung ist ungültig. Eine automatische Wiederherstellung ist gesperrt.",
-      recovery_conflict:
+      ),
+      recovery_conflict: this._t(
         "Das Programm wurde seit dem Fehler anderweitig geändert. Die Wiederherstellung ist zum Schutz dieser Änderungen gesperrt.",
-      interrupted:
+      ),
+      interrupted: this._t(
         "Der Vorgang wurde unterbrochen. Die Sicherung ist erhalten.",
-      write_failed:
+      ),
+      write_failed: this._t(
         "Die Übertragung ist fehlgeschlagen. Einzelne Änderungen können bereits übernommen worden sein.",
-      verification_failed:
+      ),
+      verification_failed: this._t(
         "Das gelesene Programm stimmt nicht vollständig mit dem gewünschten Stand überein.",
-      read_failed:
+      ),
+      read_failed: this._t(
         "Das Ergebnis konnte nicht vollständig gelesen und geprüft werden.",
-      restore_failed:
+      ),
+      restore_failed: this._t(
         "Die Wiederherstellung konnte nicht bestätigt werden. Die Sicherung bleibt erhalten.",
+      ),
     };
     let text = this._saveNotice ?? "";
     if (this._operationLocked()) {
-      text = `Speicherung läuft oder wird geprüft · ${status?.completed ?? 0}/${
+      text = this._l`Speicherung läuft oder wird geprüft · ${
+        status?.completed ?? 0
+      }/${
         status?.total ?? 0
       } Slots übertragen. Bei Verbindungsabbruch läuft der Vorgang in Home Assistant weiter. Nicht anderweitig bearbeiten.`;
     } else if (this._saveNotice) text = this._saveNotice;
     else if (status?.state === "succeeded") {
-      text = "Gespeichert und vollständig geprüft.";
+      text = this._t("Gespeichert und vollständig geprüft.");
     } else if (status?.state === "rolled_back") {
-      text =
-        "Der vorherige Stand wurde wiederhergestellt und vollständig geprüft. Ein vorhandener Entwurf bleibt lokal erhalten.";
+      text = this._t(
+        "Der vorherige Stand wurde wiederhergestellt und vollständig geprüft. Ein vorhandener Entwurf bleibt lokal erhalten.",
+      );
     } else if (["recovery_required", "rejected"].includes(status?.state)) {
       text = errors[status.error] ??
-        "Der Vorgang konnte nicht abgeschlossen werden. Bitte den aktuellen Stand prüfen.";
+        this._t(
+          "Der Vorgang konnte nicht abgeschlossen werden. Bitte den aktuellen Stand prüfen.",
+        );
     }
-    return `${
-      text ? `<p class="notice" role="status">${escapeHtml(text)}</p>` : ""
+    return this._l`${
+      text
+        ? this._l`<p class="notice" role="status">${escapeHtml(text)}</p>`
+        : ""
     }
       ${
       status?.can_restore && this._admin() && !this._operationLocked() &&
         !this._confirmRestore
-        ? '<button class="action" type="button" data-action="restore">Vorherigen Stand wiederherstellen …</button>'
+        ? this._t(
+          '<button class="action" type="button" data-action="restore">Vorherigen Stand wiederherstellen …</button>',
+        )
         : ""
     }
       ${
       this._confirmRestore
-        ? '<p class="notice" role="alert">Den gesicherten Stand vor dem Speichern an die Heizung zurückschreiben? Die Sicherung bleibt bei einem Fehler erhalten.</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-restore">Ja, wiederherstellen</button><button class="action" type="button" data-action="cancel-restore">Jetzt nicht</button></div>'
+        ? this._t(
+          '<p class="notice" role="alert">Den gesicherten Stand vor dem Speichern an die Heizung zurückschreiben? Die Sicherung bleibt bei einem Fehler erhalten.</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-restore">Ja, wiederherstellen</button><button class="action" type="button" data-action="cancel-restore">Jetzt nicht</button></div>',
+        )
         : ""
     }
       ${
       this._confirmSave
-        ? `<p class="notice" role="alert">${
+        ? this._l`<p class="notice" role="alert">${
           draftChanges(this._draft).length
         } geänderte Slots aus dem gesamten Wochenentwurf jetzt an die Heizung übertragen?</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-save">Jetzt speichern</button><button class="action" type="button" data-action="cancel-save">Weiter bearbeiten</button></div>`
         : ""
@@ -1088,6 +1415,14 @@ export class BuderusRc30ScheduleCard extends ElementBase {
   }
 
   _acceptSaveStatus(status) {
+    if (
+      status.schedule_program &&
+      status.schedule_program !==
+        this._currentEntity()?.attributes.schedule_program &&
+      !status.busy && !status.can_restore
+    ) {
+      status = { ...status, state: "idle", error: null };
+    }
     this._saveStatus = status;
     if (this._uncertain && status.request_id === this._saveRequestId) {
       this._saveNotice = null;
@@ -1128,8 +1463,9 @@ export class BuderusRc30ScheduleCard extends ElementBase {
             .includes(error?.code)
           ? error.code
           : "unreachable";
-      this._saveNotice =
-        "Speicherstatus nicht erreichbar. Bitte Verbindung und installierte Integrationsversion prüfen.";
+      this._saveNotice = this._t(
+        "Speicherstatus nicht erreichbar. Bitte Verbindung und installierte Integrationsversion prüfen.",
+      );
       this._render();
     } finally {
       this._statusLoading = false;
@@ -1142,6 +1478,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     const payload = {
       type: "buderus_rc30/save",
       entity_id: this._entity,
+      schedule_program: this._draft.base.schedule_program,
       // getRandomValues also works on local HTTP Home Assistant installations.
       request_id: Array.from(
         crypto.getRandomValues(new Uint8Array(16)),
@@ -1164,6 +1501,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     const payload = {
       type: "buderus_rc30/restore",
       entity_id: this._entity,
+      schedule_program: this._currentEntity().attributes.schedule_program,
       request_id: this._saveStatus.request_id,
       confirmed: true,
     };
@@ -1185,8 +1523,9 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       // A lost response never proves that the gateway remained unchanged.
       this._saving = false;
       this._uncertain = true;
-      this._saveNotice =
-        "Antwort fehlt. Der gespeicherte Vorgangsstatus wird abgefragt; es wird nicht erneut geschrieben.";
+      this._saveNotice = this._t(
+        "Antwort fehlt. Der gespeicherte Vorgangsstatus wird abgefragt; es wird nicht erneut geschrieben.",
+      );
       await this._refreshSaveStatus();
     } finally {
       this._render();
@@ -1199,6 +1538,10 @@ export class BuderusRc30ScheduleCard extends ElementBase {
   }
 
   _handleAction(action, index) {
+    if (action === "detect-programs") {
+      void this._detectPrograms();
+      return;
+    }
     if (action === "refresh-schedule") {
       void this._refreshSchedule();
       return;
@@ -1208,6 +1551,39 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       return;
     }
     if (this._operationLocked()) return;
+    if (action === "apply-copy") {
+      try {
+        const blocked = draftBlockReason(this._currentEntity(), this._draft);
+        if (blocked) throw new Error(blocked);
+        if (!this._copyForm) return;
+        this._remember(
+          copyDraftDay(
+            this._draft,
+            this._copyForm.source,
+            this._copyForm.targets,
+          ),
+        );
+        this._copyForm = null;
+        this._draftError = null;
+      } catch (error) {
+        this._draftError = error.message;
+      }
+      this._render();
+      return;
+    }
+    if (["copy-workdays", "copy-all"].includes(action) && this._copyForm) {
+      this._copyForm.targets = DAYS.map((_, day) => day).filter((day) =>
+        day !== this._copyForm.source && (action === "copy-all" || day < 5)
+      );
+      this._render();
+      return;
+    }
+    if (action === "cancel-copy") {
+      if (this._copyForm?.targets.length) this._confirmPointCancel = true;
+      else this._copyForm = null;
+      this._render();
+      return;
+    }
     if (action === "save") {
       if (this._canSave()) this._confirmSave = true;
       this._render();
@@ -1250,6 +1626,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         "period-edit",
         "period-add",
         "period-remove",
+        "copy-day",
         "preview",
       ].includes(action) &&
       this._pointFormDirty()
@@ -1261,11 +1638,19 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     }
     if (action === "discard") {
       if (this._hasUnsavedChanges()) {
+        this._confirmPointCancel = false;
+        this._pendingAction = null;
         this._confirmDiscard = true;
       } else this._clearDraft();
-    } else if (action === "confirm-discard") this._clearDraft();
-    else if (action === "keep") this._confirmDiscard = false;
-    else if (action === "cancel-point") {
+    } else if (action === "confirm-discard") {
+      const program = this._pendingProgram;
+      this._pendingProgram = null;
+      this._clearDraft();
+      if (program) void this._selectProgram(program);
+    } else if (action === "keep") {
+      this._confirmDiscard = false;
+      this._pendingProgram = null;
+    } else if (action === "cancel-point") {
       if (this._pointFormDirty()) this._confirmPointCancel = true;
       else this._pointForm = null;
     } else if (action === "keep-point") {
@@ -1273,6 +1658,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       this._pendingAction = null;
     } else if (action === "discard-point") {
       this._pointForm = null;
+      this._copyForm = null;
       this._confirmPointCancel = false;
       const pending = this._pendingAction;
       this._pendingAction = null;
@@ -1304,13 +1690,18 @@ export class BuderusRc30ScheduleCard extends ElementBase {
               this._hass.config?.time_zone ?? "Europe/Berlin",
             ).day;
             if (!Number.isInteger(day) || day < 0 || day > 6) {
-              throw new Error("Ungültiger Tag.");
+              throw new Error(this._t("Ungültiger Tag."));
             }
             this._dialogDay = day;
             this._pointForm = null;
+            this._copyForm = null;
+          } else if (action === "copy-day") {
+            this._pointForm = null;
+            this._copyForm = { source: this._dialogDay, targets: [] };
           } else if (
             ["period-edit", "period-add", "period-remove"].includes(action)
           ) {
+            this._copyForm = null;
             const periods = dayHeatingPeriods(this._draft, this._dialogDay);
             if (action === "period-add") {
               const attrs = draftAttributes(this._draft);
@@ -1324,7 +1715,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
                 )
                 : Number(index);
               const gap = intervals[gapIndex];
-              if (!gap) throw new Error("Zeitraum nicht gefunden.");
+              if (!gap) throw new Error(this._t("Zeitraum nicht gefunden."));
               this._pointForm = {
                 kind: "period",
                 periodIndex: null,
@@ -1336,7 +1727,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
               };
             } else {
               const period = periods[Number(index)];
-              if (!period) throw new Error("Zeitraum nicht gefunden.");
+              if (!period) throw new Error(this._t("Zeitraum nicht gefunden."));
               this._pointForm = {
                 kind: action === "period-remove" ? "delete-period" : "period",
                 periodIndex: Number(index),
@@ -1368,6 +1759,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
 
   _clearDraft() {
     this._draft = null;
+    this._copyForm = null;
     this._confirmSave = false;
     this._pointForm = null;
     this._history = [];
@@ -1379,6 +1771,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
   }
 
   _pointFormDirty() {
+    if (this._copyForm?.targets.length) return true;
     if (!this._pointForm) return false;
     if (this._pointForm.kind === "delete-period") return true;
     if (this._pointForm.kind === "period") {
@@ -1406,7 +1799,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       const blocked = draftBlockReason(this._currentEntity(), this._draft);
       if (blocked) throw new Error(blocked);
       if (!["period", "delete-period"].includes(this._pointForm.kind)) {
-        throw new Error("Ungültige Zeitraum-Eingabe.");
+        throw new Error(this._t("Ungültige Zeitraum-Eingabe."));
       }
       const point = this._pointForm;
       this._remember(
@@ -1438,43 +1831,59 @@ export class BuderusRc30ScheduleCard extends ElementBase {
 
   _pointLabel(slot) {
     return slot.occupied
-      ? `${LABELS[DAYS.indexOf(slot.day)]} ${slot.time} · ${
-        slot.mode === "on" ? "Heizzeit" : "Absenkzeit"
+      ? this._l`${this._t(LABELS[DAYS.indexOf(slot.day)])} ${slot.time} · ${
+        slot.mode === "on" ? this._t("Heizzeit") : this._t("Absenkzeit")
       }`
       : "leer";
   }
 
+  _confirmationMarkup() {
+    const discard = this._confirmDiscard;
+    return this
+      ._l`<dialog class="confirmation-dialog" aria-labelledby="rc30-confirm-title"><h3 id="rc30-confirm-title">${
+      discard ? this._t("Änderungen verwerfen?") : this._t("Eingabe verwerfen?")
+    }</h3><p>${
+      discard
+        ? this._t(
+          "Ungespeicherte Änderungen verwerfen? Sie werden nicht gespeichert.",
+        )
+        : this._t(
+          "Diese Eingabe wurde noch nicht mit Apply bestätigt. Eingabe verwerfen?",
+        )
+    }</p><div class="toolbar"><button class="action" type="button" data-action="${
+      discard ? "keep" : "keep-point"
+    }" autofocus>Weiter bearbeiten</button><button class="action" type="button" data-action="${
+      discard ? "confirm-discard" : "discard-point"
+    }">${
+      discard ? this._t("Änderungen verwerfen") : this._t("Eingabe verwerfen")
+    }</button></div></dialog>`;
+  }
+
   _draftMessages() {
-    return `${
+    return this._l`${
       this._draft && !this._draft.slots.some((slot) => slot.occupied)
-        ? '<p class="notice">Ein vollständig leeres Programm wird nicht übertragen, da dessen Heizverhalten nicht eindeutig ist. Bitte mindestens einen Schaltpunkt beibehalten.</p>'
+        ? this._t(
+          '<p class="notice">Ein vollständig leeres Programm wird nicht übertragen, da dessen Heizverhalten nicht eindeutig ist. Bitte mindestens einen Schaltpunkt beibehalten.</p>',
+        )
         : ""
     }${
-      this._confirmDiscard
-        ? `<p class="notice" role="alert">Ungespeicherte Änderungen verwerfen? Sie werden nicht gespeichert.</p><div class="toolbar"><button class="action" type="button" data-action="confirm-discard">Änderungen verwerfen</button><button class="action" type="button" data-action="keep">Weiter bearbeiten</button></div>`
-        : ""
-    }
-      ${
       this._draftError
-        ? `<p class="draft-error" role="alert">${
-          escapeHtml(this._draftError)
+        ? this._l`<p class="draft-error" role="alert">${
+          escapeHtml(this._t(this._draftError))
         }</p>`
-        : ""
-    }
-      ${
-      this._confirmPointCancel
-        ? `<p class="notice" role="alert">Diese Eingabe wurde noch nicht mit Apply bestätigt. Eingabe verwerfen?</p><div class="toolbar"><button class="action" type="button" data-action="discard-point">Eingabe verwerfen</button><button class="action" type="button" data-action="keep-point">Weiter bearbeiten</button></div>`
         : ""
     }`;
   }
 
   _draftPanel(blocked) {
     const changes = draftChanges(this._draft);
-    return `<section class="draft-area" aria-label="Schaltzeitenentwurf">
+    return this._l`<section class="draft-area" aria-label="Schaltzeitenentwurf">
       <p class="hint">Tagesbalken anklicken, um Heizzeiten im Tagesdialog zu bearbeiten. Apply ändert nur den Entwurf.</p>
       ${
       blocked
-        ? `<p class="notice" role="status">${escapeHtml(blocked)}</p>`
+        ? this._l`<p class="notice" role="status">${
+          escapeHtml(this._t(blocked))
+        }</p>`
         : ""
     }
       ${this._dialogDay === null ? this._draftMessages() : ""}
@@ -1483,14 +1892,14 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     }><summary>Ungespeicherte Änderungen · ${changes.length}</summary>
         ${
       changes.length
-        ? `<ul class="changes">${
+        ? this._l`<ul class="changes">${
           changes.map(({ before, after }) =>
-            `<li>${escapeHtml(this._pointLabel(before))} → <strong>${
+            this._l`<li>${escapeHtml(this._pointLabel(before))} → <strong>${
               escapeHtml(this._pointLabel(after))
             }</strong></li>`
           ).join("")
         }</ul>`
-        : '<p class="hint">Noch keine Änderungen.</p>'
+        : this._t('<p class="hint">Noch keine Änderungen.</p>')
     }
       </details>
       <div class="toolbar"><button class="action" type="button" data-action="start">Tag bearbeiten</button>
@@ -1542,7 +1951,8 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           this._pointForm.periodIndex === periodIndex &&
           ["period", "delete-period"].includes(this._pointForm.kind)
         ) return this._periodFormMarkup(disabled);
-        return `<div class="heating-row"><button class="period-row" type="button" data-action="period-edit" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
+        return this
+          ._l`<div class="heating-row"><button class="period-row" type="button" data-action="period-edit" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
           formatMinute(period.start)
         } bis ${formatMinute(period.end)} bearbeiten"><span>${
           formatMinute(period.start)
@@ -1552,7 +1962,8 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           formatMinute(period.start)
         } bis ${formatMinute(period.end)} löschen">Löschen</button></div>`;
       }
-      return `<button class="period-row" type="button" data-action="period-add" data-index="${intervalIndex}" ${disabled} aria-label="Zeitraum im Bereich ${
+      return this
+        ._l`<button class="period-row" type="button" data-action="period-add" data-index="${intervalIndex}" ${disabled} aria-label="Zeitraum im Bereich ${
         formatMinute(interval.start)
       } bis ${formatMinute(interval.end)} anlegen"><span>${
         formatMinute(interval.start)
@@ -1560,25 +1971,33 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         formatMinute(interval.end)
       }</span><span class="phase">Absenkzeit · + Zeitraum</span></button>`;
     }).join("");
-    return `<dialog class="day-dialog" aria-labelledby="rc30-day-title"><div class="dialog-shell">
+    return this
+      ._l`<dialog class="day-dialog" aria-labelledby="rc30-day-title"><div class="dialog-shell">
       <header class="dialog-header"><h2 id="rc30-day-title">${
-      LABELS[day]
+      this._t(LABELS[day])
     } · Heizzeiten</h2><button class="action" type="button" data-action="discard" aria-label="Editor schließen">✕</button></header>
       <div class="dialog-body"><div class="day-tabs" aria-label="Wochentag">${
       DAYS.map((_, index) =>
-        `<button class="action day-tab" type="button" data-action="day" data-index="${index}" aria-pressed="${
+        this
+          ._l`<button class="action day-tab" type="button" data-action="day" data-index="${index}" aria-pressed="${
           day === index
-        }" aria-label="${LABELS[index]}${
-          dirtyDays[index] ? ", ungespeicherte Änderungen" : ""
-        }">${LABELS[index].slice(0, 2)}${dirtyDays[index] ? " •" : ""}</button>`
+        }" aria-label="${this._t(LABELS[index])}${
+          dirtyDays[index] ? this._t(", ungespeicherte Änderungen") : ""
+        }">${this._t(LABELS[index]).slice(0, 2)}${
+          dirtyDays[index] ? " •" : ""
+        }</button>`
       ).join("")
     }</div>
-        <p class="hint">Entwurf · own 1 · ${
+        <p class="hint">Entwurf · ${
+      escapeHtml(this._draft.base.schedule_program)
+    } · ${
       42 - attrs.free_slots
     }/42 Slots belegt. Änderungen werden noch nicht an die Heizung übertragen.</p>
         ${
       blocked
-        ? `<p class="notice" role="status">${escapeHtml(blocked)}</p>`
+        ? this._l`<p class="notice" role="status">${
+          escapeHtml(this._t(blocked))
+        }</p>`
         : ""
     }
         <div class="dialog-status">Aktuelle Uhrzeit: ${
@@ -1586,14 +2005,15 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     }</div>
         <div class="scale" style="margin-left:0" aria-hidden="true">${
       [0, 6, 12, 18, 24].map((hour) =>
-        `<span class="tick" style="left:${hour / 24 * 100}%">${
+        this._l`<span class="tick" style="left:${hour / 24 * 100}%">${
           String(hour).padStart(2, "0")
         }</span>`
       ).join("")
     }</div>
         <div class="dialog-track" aria-label="Tagesvorschau">${
       periods.map((period, index) =>
-        `<button type="button" class="segment" data-action="period-edit" data-index="${index}" ${disabled} style="left:${
+        this
+          ._l`<button type="button" class="segment" data-action="period-edit" data-index="${index}" ${disabled} style="left:${
           period.start / DAY_MINUTES * 100
         }%;width:${
           (period.end - period.start) / DAY_MINUTES * 100
@@ -1608,29 +2028,53 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         ${this._saveMessages()}
         ${
       !week.days.length
-        ? '<p class="notice">Noch keine Schaltpunkte vorhanden. Du kannst eine erste Heizzeit als Entwurf anlegen.</p>'
+        ? this._t(
+          '<p class="notice">Noch keine Schaltpunkte vorhanden. Du kannst eine erste Heizzeit als Entwurf anlegen.</p>',
+        )
         : ""
     }
+        ${this._copyForm ? this._copyFormMarkup(disabled) : ""}
         ${rows}
-        <div class="toolbar"><button class="action primary" type="button" data-action="period-add" ${
+        <div class="toolbar"><button class="action" type="button" data-action="copy-day" ${disabled}>Tag kopieren …</button><button class="action primary" type="button" data-action="period-add" ${
       blocked ? "disabled" : ""
     }>+ Zeitraum</button><button class="action" type="button" data-action="undo" ${
       blocked || !this._history.length ? "disabled" : ""
     }>Rückgängig</button></div>
-      </div><footer class="dialog-footer">${this._refreshButton()}<div class="toolbar"><button class="action" type="button" data-action="preview">Wochenvorschau</button><button class="action" type="button" data-action="discard">Cancel</button>${this._saveButton()}</div>${this._saveHint()}</footer>
+      </div><footer class="dialog-footer">${this._programControls()}${this._refreshButton()}<div class="toolbar"><button class="action" type="button" data-action="preview">Wochenvorschau</button><button class="action" type="button" data-action="discard">Cancel</button>${this._saveButton()}</div>${this._saveHint()}</footer>
     </div></dialog>`;
+  }
+
+  _copyFormMarkup(disabled) {
+    const { source, targets } = this._copyForm;
+    return this._l`<section class="point-form"><h3>${
+      this._t(LABELS[source])
+    } kopieren</h3><p class="hint">Ersetzt Heiz- und Absenkzeiten der ausgewählten Zieltage. Apply übernimmt die Kopie nur in den Wochenentwurf.</p><div class="day-tabs">${
+      DAYS.map((_, day) =>
+        this._l`<label><input type="checkbox" data-copy-day="${day}" ${
+          day === source || disabled ? "disabled" : ""
+        } ${targets.includes(day) ? "checked" : ""}>${
+          this._t(LABELS[day]).slice(0, 2)
+        }</label>`
+      ).join("")
+    }</div><div class="toolbar"><button class="action" type="button" data-action="copy-workdays" ${disabled}>Mo–Fr</button><button class="action" type="button" data-action="copy-all" ${disabled}>Alle anderen Tage</button><button class="action primary" type="button" data-action="apply-copy" ${
+      disabled || !targets.length ? "disabled" : ""
+    }>Apply · ${targets.length} Tage</button><button class="action" type="button" data-action="cancel-copy">Cancel</button></div></section>`;
   }
 
   _periodFormMarkup(disabled) {
     const point = this._pointForm;
     if (point.kind === "delete-period") {
-      return `<form class="point-form period-form"><h3>Heizzeit entfernen?</h3><p>${point.from} – ${point.to}</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button></div></form>`;
+      return this
+        ._l`<form class="point-form period-form"><h3>Heizzeit entfernen?</h3><p>${point.from} – ${point.to}</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button></div></form>`;
     }
-    return `<form class="point-form period-form"><h3>${
-      point.periodIndex === null ? "Neuer Zeitraum" : "Heizzeit ändern"
+    return this._l`<form class="point-form period-form"><h3>${
+      point.periodIndex === null
+        ? this._t("Neuer Zeitraum")
+        : this._t("Heizzeit ändern")
     }</h3><div class="fields">${
       point.periodIndex === null
-        ? `<label class="period-type">Art<select data-point-field="mode" ${disabled}><option value="on" ${
+        ? this
+          ._l`<label class="period-type">Art<select data-point-field="mode" ${disabled}><option value="on" ${
           point.mode === "on" ? "selected" : ""
         }>Heizzeit</option><option value="off" ${
           point.mode === "off" ? "selected" : ""
@@ -1642,17 +2086,19 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       escapeHtml(point.to)
     }" required ${disabled}></label></div><p class="hint">10-Minuten-Schritte · Ende bis 24:00</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button>${
       point.periodIndex !== null
-        ? `<button class="action" type="button" data-action="period-remove" data-index="${point.periodIndex}" ${disabled}>Löschen</button>`
+        ? this
+          ._l`<button class="action" type="button" data-action="period-remove" data-index="${point.periodIndex}" ${disabled}>Löschen</button>`
         : ""
     }</div></form>`;
   }
 
   _weekMarkup(week, clock) {
-    return `<div class="legend"><span><i class="swatch on"></i>Heizzeit</span>
+    return this
+      ._l`<div class="legend"><span><i class="swatch on"></i>Heizzeit</span>
       <span><i class="swatch"></i>Absenkzeit</span></div>
       <div class="scale" aria-hidden="true">${
       [0, 6, 12, 18, 24].map((hour) =>
-        `<span class="tick" style="left:${hour / 24 * 100}%">${
+        this._l`<span class="tick" style="left:${hour / 24 * 100}%">${
           String(hour).padStart(2, "0")
         }</span>`
       ).join("")
@@ -1663,16 +2109,20 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           interval.mode === "on"
         );
         const ranges = heating.map((interval) =>
-          `${formatMinute(interval.start)}–${formatMinute(interval.end)}`
+          this._l`${formatMinute(interval.start)}–${formatMinute(interval.end)}`
         );
-        const readable = ranges.length ? ranges.join(" · ") : "Keine Heizzeit";
-        return `<div class="day ${clock?.day === index ? "today" : ""}">
+        const readable = ranges.length
+          ? ranges.join(" · ")
+          : this._t("Keine Heizzeit");
+        return this._l`<div class="day ${clock?.day === index ? "today" : ""}">
           <button class="day-button" data-day="${index}" type="button"
-            aria-label="${LABELS[index]}: ${readable}. Tag bearbeiten.">
-            <span class="label">${LABELS[index].slice(0, 2)}</span>
+            aria-label="${
+          this._t(LABELS[index])
+        }: ${readable}. Tag bearbeiten.">
+            <span class="label">${this._t(LABELS[index]).slice(0, 2)}</span>
             <span class="track" aria-hidden="true">${
           heating.map((interval) =>
-            `<span class="segment" style="left:${
+            this._l`<span class="segment" style="left:${
               interval.start / DAY_MINUTES * 100
             }%;width:${
               (interval.end - interval.start) / DAY_MINUTES * 100
@@ -1680,11 +2130,13 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           ).join("")
         }${
           [6, 12, 18].map((hour) =>
-            `<span class="gridline" style="left:${hour / 24 * 100}%"></span>`
+            this._l`<span class="gridline" style="left:${
+              hour / 24 * 100
+            }%"></span>`
           ).join("")
         }${
           clock?.day === index
-            ? `<span class="now" style="left:${
+            ? this._l`<span class="now" style="left:${
               Math.min(clock.minute / DAY_MINUTES * 100, 99.8)
             }%"></span>`
             : ""
@@ -1698,6 +2150,16 @@ export class BuderusRc30ScheduleCard extends ElementBase {
 }
 
 class BuderusRc30ScheduleEditor extends ElementBase {
+  _language() {
+    return resolveLanguage(this._config?.language, this._hass?.language);
+  }
+  _t(text) {
+    return translate(text, this._language());
+  }
+  _l(strings, ...values) {
+    return localizedTemplate(this._language(), strings, ...values);
+  }
+
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -1717,6 +2179,13 @@ class BuderusRc30ScheduleEditor extends ElementBase {
     });
   }
   setConfig(config) {
+    if (
+      config.language !== undefined &&
+      config.language !== "auto" &&
+      !Object.hasOwn(translations, config.language)
+    ) {
+      throw new Error("Unsupported card language");
+    }
     this._config = { ...config };
     this._render();
   }
@@ -1727,10 +2196,12 @@ class BuderusRc30ScheduleEditor extends ElementBase {
   _render() {
     if (!this._config || !this._hass) return;
     const candidates = Object.entries(this._hass.states).filter(([id, state]) =>
-      id.startsWith("sensor.") && state.attributes?.schedule_program === "own 1"
+      id.startsWith("sensor.") &&
+      ["own 1", "own 2"].includes(state.attributes?.schedule_program)
     );
     const signature = JSON.stringify([
       this._config,
+      this._language(),
       candidates.map(([id]) => id),
     ]);
     if (signature === this._signature) return;
@@ -1741,7 +2212,7 @@ class BuderusRc30ScheduleEditor extends ElementBase {
     ) {
       candidates.push([this._config.entity, { attributes: {} }]);
     }
-    this.shadowRoot.innerHTML = `<style>
+    this.shadowRoot.innerHTML = this._l`<style>
       label { display:block; margin:16px 0; font-size:14px; }
       input,select { display:block; width:100%; box-sizing:border-box; margin-top:8px;
         padding:12px; border:1px solid var(--divider-color,#aaa); border-radius:6px;
@@ -1751,7 +2222,7 @@ class BuderusRc30ScheduleEditor extends ElementBase {
       <option value="">Automatisch erkennen (genau ein Sensor)</option>
       ${
       candidates.map(([id, state]) =>
-        `<option value="${escapeHtml(id)}" ${
+        this._l`<option value="${escapeHtml(id)}" ${
           this._config.entity === id ? "selected" : ""
         }>${escapeHtml(state.attributes.friendly_name ?? id)}</option>`
       ).join("")
@@ -1760,6 +2231,21 @@ class BuderusRc30ScheduleEditor extends ElementBase {
         value="${
       escapeHtml(this._config.title ?? "")
     }" placeholder="Wochenprogramm"></label>
+      <label>${
+      this._t("Sprache")
+    }<select data-field="language"><option value="auto" ${
+      !this._config.language || this._config.language === "auto"
+        ? "selected"
+        : ""
+    }>${this._t("Automatisch (Home Assistant)")}</option>${
+      Object.keys(translations).map((language) =>
+        this._l`<option value="${language}" ${
+          this._config.language === language ? "selected" : ""
+        }>${
+          new Intl.DisplayNames([language], { type: "language" }).of(language)
+        }</option>`
+      ).join("")
+    }</select></label>
       <p>Die Karte liest die vorhandenen Sensorattribute. Sie verändert keine Schaltzeiten.</p>`;
   }
 }

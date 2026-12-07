@@ -2,6 +2,7 @@
 import {
   addDraftPeriod,
   changeDraftPeriod,
+  copyDraftDay,
   createDraft,
   dayHeatingPeriods,
   draftAttributes,
@@ -244,4 +245,53 @@ Deno.test("typed additions enforce slot capacity, valid types and atomic input r
     dayHeatingPeriods(addDraftPeriod(ordinary(), 0, "10:00", "11:00", "on"), 0),
     [{ start: 360, end: 540 }, { start: 600, end: 660 }],
   );
+});
+
+Deno.test("day copies preserve source and unselected days including the week boundary", () => {
+  const original = draft([["su", "22:00", "on"], ["mo", "02:00", "off"], [
+    "mo",
+    "06:00",
+    "on",
+  ], ["mo", "09:00", "off"]]);
+  const saved = JSON.stringify(original);
+  const next = copyDraftDay(original, 0, [1, 6]);
+  for (const day of [1, 6]) {
+    equal(dayHeatingPeriods(next, day), dayHeatingPeriods(original, 0));
+  }
+  for (const day of [0, 2, 3, 4, 5]) {
+    equal(dayHeatingPeriods(next, day), dayHeatingPeriods(original, day));
+  }
+  equal(JSON.stringify(original), saved);
+});
+Deno.test("copy rejects a final plan above 42 without partially replacing targets", () => {
+  const original = draft(
+    Array.from(
+      { length: 8 },
+      (
+        _,
+        i,
+      ) => ["mo", `${String(i).padStart(2, "0")}:00`, i % 2 ? "off" : "on"],
+    ),
+  );
+  const saved = JSON.stringify(original);
+  throws(() => copyDraftDay(original, 0, [1, 2, 3, 4, 5, 6]));
+  equal(JSON.stringify(original), saved);
+  const next = copyDraftDay(original, 0, [1, 2, 3, 4]);
+  equal(next.slots.filter((slot) => slot.occupied).length, 40);
+});
+Deno.test("copy frees all replaced points before allocating a final full 42-slot plan", () => {
+  const days = ["mo", "tu", "we", "th", "fr", "sa", "su"];
+  const original = draft(
+    days.flatMap((day, index) =>
+      (index ? [0, 2, 4, 6, 8, 10] : [0, 1, 3, 5, 7, 9]).map((
+        hour,
+        i,
+      ) => [day, `${String(hour).padStart(2, "0")}:00`, i % 2 ? "off" : "on"])
+    ),
+  );
+  const next = copyDraftDay(original, 0, [1, 2, 3, 4, 5, 6]);
+  equal(next.slots.filter((slot) => slot.occupied).length, 42);
+  for (let day = 0; day < 7; day++) {
+    equal(dayHeatingPeriods(next, day), dayHeatingPeriods(original, 0));
+  }
 });

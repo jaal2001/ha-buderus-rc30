@@ -8,7 +8,14 @@ import pytest
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.buderus_rc30.websocket import ws_refresh, ws_restore, ws_save, ws_status
+from custom_components.buderus_rc30.websocket import (
+    ws_programs,
+    ws_refresh,
+    ws_restore,
+    ws_save,
+    ws_select_program,
+    ws_status,
+)
 from custom_components.buderus_rc30.writer import SaveError
 
 
@@ -47,7 +54,9 @@ async def test_status_is_local_and_excludes_backup(hass, loaded):
     assert "before" not in result[1]
 
 
-@pytest.mark.parametrize("command", [ws_save, ws_restore, ws_status, ws_refresh])
+@pytest.mark.parametrize(
+    "command", [ws_save, ws_restore, ws_status, ws_refresh, ws_programs, ws_select_program]
+)
 async def test_all_commands_require_admin(hass, loaded, command):
     entity, writer = loaded
     writer.async_save = AsyncMock()
@@ -56,6 +65,8 @@ async def test_all_commands_require_admin(hass, loaded, command):
         message.update(request_id="test", confirmed=True)
     if command is ws_save:
         message.update(expected_slots=[], slots=[])
+    if command is ws_select_program:
+        message.update(schedule_program="own 2")
     with pytest.raises(Unauthorized):
         await invoke(hass, command, message, admin=False)
     writer.async_save.assert_not_awaited()
@@ -75,6 +86,8 @@ async def test_explicit_confirmation_is_required(hass, loaded, command):
     }
     if command is ws_save:
         message.update(expected_slots=[], slots=[])
+    if command is ws_select_program:
+        message.update(schedule_program="own 2")
     result = await invoke(hass, command, message)
     assert result[1] == "confirmation_required"
     writer.async_save.assert_not_awaited()
@@ -163,3 +176,30 @@ async def test_refresh_command_reads_once_and_status_never_polls(hass, loaded, m
     assert result == ("result", {"refreshed": True})
     mock_poll.assert_awaited_once_with(fresh=True)
     assert not writer.coordinator.refreshing
+
+
+@pytest.mark.parametrize("command", [ws_save, ws_restore, ws_refresh])
+async def test_stale_bank_commands_are_rejected_without_reads_or_writes(
+    hass, loaded, mock_poll, command
+):
+    """An old card cannot send its own-one draft to a newly selected own-two bank."""
+    entity, writer = loaded
+    writer.schedule_program = "own 2"
+    writer.async_save = AsyncMock()
+    writer.async_restore = AsyncMock()
+    mock_poll.reset_mock()
+    message = {
+        "id": 1,
+        "type": command._ws_command,
+        "entity_id": entity,
+        "schedule_program": "own 1",
+    }
+    if command in (ws_save, ws_restore):
+        message.update(request_id="old-card", confirmed=True)
+    if command is ws_save:
+        message.update(expected_slots=[], slots=[])
+    result = await invoke(hass, command, message)
+    assert result[1] == "program_changed"
+    writer.async_save.assert_not_awaited()
+    writer.async_restore.assert_not_awaited()
+    mock_poll.assert_not_awaited()

@@ -59,10 +59,17 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: EmsEspClient) -> None:
         super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=entry, update_interval=None)
+        self.schedule_program = entry.options.get("schedule_program", "own 1")
+        self.supports_own2 = entry.options.get("supports_own2")
         self.client = client
         self.writer = ScheduleWriter(hass, entry.entry_id, self)
         self.cache = Store(
-            hass, 1, f"{DOMAIN}_schedule_{entry.entry_id}", private=True, atomic_writes=True
+            hass,
+            1,
+            f"{DOMAIN}_schedule_{entry.entry_id}"
+            + ("_own2" if self.schedule_program == "own 2" else ""),
+            private=True,
+            atomic_writes=True,
         )
         self.schedule_source = "stored"
         self.refresh_error: str | None = None
@@ -75,6 +82,8 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
             saved = await self.cache.async_load()
             if saved is None:
                 return False
+            if saved.get("schedule_program", "own 1") != self.schedule_program:
+                raise ValueError
             slots = decode_slots(saved["slots"])
             program = saved["active_program"]
             stamp = datetime.fromisoformat(saved["verified_at"])
@@ -86,18 +95,23 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
                 or stamp > datetime.now(UTC) + timedelta(minutes=5)
             ):
                 raise ValueError
-            self.async_set_updated_data(ScheduleSnapshot(slots, program, stamp))
+            self.async_set_updated_data(
+                ScheduleSnapshot(slots, program, stamp, self.schedule_program)
+            )
             return True
         except Exception:
             _LOGGER.warning("Stored RC30 schedule could not be loaded; a complete read is required")
             return False
 
     async def _async_store_snapshot(self, snapshot: ScheduleSnapshot) -> None:
+        if snapshot.schedule_program != self.schedule_program:
+            raise ValueError("Snapshot belongs to another schedule")
         self.schedule_source = "read"
         self.refresh_error = None
         try:
             await self.cache.async_save(
                 {
+                    "schedule_program": self.schedule_program,
                     "slots": [slot.as_dict() for slot in snapshot.slots],
                     "active_program": snapshot.active_program,
                     "verified_at": snapshot.fetched_at.isoformat(),
@@ -152,3 +166,43 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
             return snapshot
         self.schedule_source = "stored"
         return self.data
+
+    async def async_detect_programs(self) -> None:
+        """Explicit capability check without a bus read or configuration mutation on the heater."""
+        if self.writer.busy or self.refreshing:
+            raise SaveError("busy")
+        self.supports_own2 = await self.client.async_supports_own2()
+        entry = self.config_entry
+        self.hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "supports_own2": self.supports_own2}
+        )
+        self.async_update_listeners()
+
+    async def async_select_program(self, program: str) -> None:
+        """Reload one explicit bank context; never change the active heating program."""
+        if program not in ("own 1", "own 2"):
+            raise SaveError("invalid_program")
+        if program == self.schedule_program:
+            return
+        if self.writer.busy or self.refreshing:
+            raise SaveError("busy")
+        if self.writer.record.get("state") not in ("idle", "succeeded", "rolled_back", "rejected"):
+            raise SaveError("recovery_required")
+        if program == "own 2" and self.supports_own2 is not True:
+            raise SaveError("unsupported_program")
+        entry = self.config_entry
+        old_options = dict(entry.options)
+        self.refreshing = True
+        self.async_update_listeners()
+        self.hass.config_entries.async_update_entry(
+            entry, options={**old_options, "schedule_program": program}
+        )
+        try:
+            if not await self.hass.config_entries.async_reload(entry.entry_id):
+                raise SaveError("read_failed")
+        except Exception:
+            self.hass.config_entries.async_update_entry(entry, options=old_options)
+            await self.hass.config_entries.async_reload(entry.entry_id)
+            raise SaveError("read_failed") from None
+        finally:
+            self.refreshing = False

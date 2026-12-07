@@ -207,8 +207,8 @@ Deno.test("Cancel and Escape warn before dropping unapplied or applied changes",
   let prevented = false;
   card.shadowRoot.listeners.get("cancel")({
     target: {
-      matches() {
-        return true;
+      matches(selector) {
+        return selector === "dialog.day-dialog";
       },
     },
     preventDefault() {
@@ -305,11 +305,9 @@ Deno.test("invalid range input stays editable and cannot change the draft", () =
     "Invalid range was applied",
   );
 });
-Deno.test("unavailable and inactive sources cannot start editing", () => {
+Deno.test("unavailable sources cannot start editing", () => {
   for (
-    const options of [{ state: "unavailable" }, {
-      active: "own 2",
-    }]
+    const options of [{ state: "unavailable" }]
   ) {
     const card = makeCard(options);
     card._handleAction("day", "0");
@@ -937,5 +935,145 @@ Deno.test("a fully heated day can still add a setback interval", () => {
     JSON.stringify(dayHeatingPeriods(card._draft, 0)) ===
       '[{"start":0,"end":720},{"start":780,"end":1440}]',
     "Full-day heating was not split correctly",
+  );
+});
+
+Deno.test("discard confirmation opens a separate modal above the editor and preserves scroll", () => {
+  const card = monday();
+  const body = { scrollTop: 780 };
+  const shown = [];
+  card.isConnected = true;
+  card.shadowRoot.querySelector = (selector) => {
+    if (selector === ".dialog-body") return body;
+    if (
+      ["dialog.day-dialog", "dialog.confirmation-dialog"].includes(selector)
+    ) {
+      if (
+        selector.includes("confirmation") && !card._confirmDiscard &&
+        !card._confirmPointCancel
+      ) return null;
+      return {
+        open: false,
+        showModal() {
+          shown.push(selector);
+        },
+      };
+    }
+    return null;
+  };
+  card._handleAction("period-edit", "0");
+  card._pointForm.from = "06:10";
+  card._handleAction("period-add", "0");
+  assert(
+    card._confirmPointCancel,
+    "Pending input did not trigger a confirmation",
+  );
+  assert(
+    shown.at(-1) === "dialog.confirmation-dialog",
+    "Confirmation is not on top",
+  );
+  assert(
+    body.scrollTop === 780,
+    "Confirmation moved the editor scroll position",
+  );
+  let html = card.shadowRoot.innerHTML;
+  assert(
+    html.indexOf('class="confirmation-dialog"') > html.indexOf("</dialog>"),
+    "Confirmation must be outside the day dialog",
+  );
+  card._handleAction("discard");
+  assert(card._confirmDiscard, "Footer Cancel did not request discard");
+  card.shadowRoot.listeners.get("cancel")({
+    target: {
+      matches(selector) {
+        return selector === "dialog.confirmation-dialog";
+      },
+    },
+    preventDefault() {},
+  });
+  assert(
+    !card._confirmDiscard && card._draft && card._pointForm.from === "06:10",
+    "Escape discarded input instead of dismissing the confirmation",
+  );
+  html = card.shadowRoot.innerHTML;
+  assert(
+    body.scrollTop === 780 && !html.includes('class="confirmation-dialog"'),
+    "Confirmation did not close cleanly",
+  );
+});
+
+Deno.test("copying several days uses one local Apply and one Undo", () => {
+  const card = monday();
+  const original = JSON.stringify(card._draft.slots);
+  card._handleAction("copy-day");
+  card._copyForm.targets = [1, 2, 3, 4];
+  card._handleAction("apply-copy");
+  for (const day of [1, 2, 3, 4]) {
+    assert(
+      JSON.stringify(dayHeatingPeriods(card._draft, day)) ===
+        JSON.stringify(dayHeatingPeriods(card._draft, 0)),
+      "Target does not match source",
+    );
+  }
+  assert(
+    card._history.length === 1 && card._copyForm === null,
+    "Copy was not one atomic edit",
+  );
+  card._handleAction("undo");
+  assert(
+    JSON.stringify(card._draft.slots) === original,
+    "Undo did not restore all target days",
+  );
+});
+
+Deno.test("own2 remains editable while own1 is active and bank changes protect drafts", () => {
+  const card = makeCard();
+  card._hass.states["sensor.schedule"].attributes.schedule_program = "own 2";
+  card._hass.states["sensor.schedule"].attributes.supports_own2 = true;
+  card._hass.user = { is_admin: true };
+  const calls = [];
+  card._hass.callWS = (payload) => {
+    calls.push(payload);
+    return Promise.resolve({});
+  };
+  card._render();
+  card._handleAction("day", "0");
+  assert(
+    card._draft?.base.schedule_program === "own 2",
+    "Inactive own2 cannot be edited",
+  );
+  applyRange(card, "period-edit", "0", "07:00", "10:00");
+  card._requestProgram("own 1");
+  assert(
+    card._confirmDiscard && calls.length === 0,
+    "Bank changed before discarding the draft",
+  );
+  card._handleAction("keep");
+  assert(
+    card._draft && !card._pendingProgram && calls.length === 0,
+    "Keep changed the program",
+  );
+});
+
+Deno.test("English and explicit German localization leave user titles untouched", () => {
+  const card = makeCard({ title: "Heizzeit" });
+  card.hass = { ...card._hass, language: "en-GB" };
+  let html = card.shadowRoot.innerHTML;
+  assert(
+    html.includes("Heating period") && html.includes("Edit schedule"),
+    "English UI was not selected",
+  );
+  assert(html.includes("<h2>Heizzeit</h2>"), "User title was translated");
+  card._handleAction("day", "0");
+  html = card.shadowRoot.innerHTML;
+  assert(
+    html.includes("Monday") && html.includes("Delete") &&
+      html.includes("Copy day"),
+    "Editor is not localized",
+  );
+  card.setConfig({ ...card._config, language: "de" });
+  assert(
+    card.shadowRoot.innerHTML.includes("Montag"),
+    "Explicit language did not override Home Assistant",
   );
 });
