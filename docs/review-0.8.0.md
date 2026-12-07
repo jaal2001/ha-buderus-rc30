@@ -109,6 +109,12 @@ HA backups and the host filesystem still need protection.
   by merge commits. The assertion that only one merge commit exists is incorrect
   for the full repository history; a shallow/single-commit view can hide it.
 
+CI action implementations are pinned to verified full commit SHAs, including the
+previously moving `v2`/`master` refs. Checkout does not persist Git credentials,
+and workflow permissions remain `contents: read`. Tool downloads and Python test
+dependencies are still maintained upstream; action pinning is not a claim of a
+fully hermetic supply chain. Pins need deliberate updates.
+
 ## Verification
 
 Regression coverage exercises automatic encoding, nested markup, hostile form

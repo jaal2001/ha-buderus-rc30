@@ -169,7 +169,7 @@ async def test_own2_reauth_validates_the_selected_bank_and_reuses_that_snapshot(
     await config_entry.start_reauth_flow(hass)
     await hass.async_block_till_done()
     flow = hass.config_entries.flow.async_progress()[0]
-    with patch.object(EmsEspClient, "async_read_schedule", autospec=True, side_effect=read):
+    with patch.object(EmsEspClient, "async_read_schedule", new=read):
         result = await hass.config_entries.flow.async_configure(
             flow["flow_id"], {CONF_API_KEY: "replacement-test-key"}
         )
