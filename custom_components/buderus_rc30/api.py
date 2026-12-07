@@ -97,11 +97,12 @@ class ScheduleSlot:
 
 @dataclass(frozen=True)
 class ScheduleSnapshot:
-    """A complete, validated pass over own 1 for heating circuit 1."""
+    """A complete, validated pass over one 42-slot bank for heating circuit one."""
 
     slots: tuple[ScheduleSlot, ...]
     active_program: str
     fetched_at: datetime
+    schedule_program: str = "own 1"
 
     @property
     def occupied_count(self) -> int:
@@ -185,8 +186,21 @@ def parse_slot(expected: int, raw: Any) -> ScheduleSlot:
 class EmsEspClient:
     """Serialize complete polls and exclusive save/restore transactions."""
 
-    def __init__(self, session: aiohttp.ClientSession, host: str, api_key: str) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        host: str,
+        api_key: str,
+        *,
+        schedule_program: str = "own 1",
+    ) -> None:
         """Use the caller's session and keep secrets out of representations."""
+        if schedule_program not in ("own 1", "own 2"):
+            raise ValueError("Unsupported schedule program")
+        self.schedule_program = schedule_program
+        self.switchtime_path = (
+            SWITCHTIME_PATH if schedule_program == "own 1" else SWITCHTIME_PATH[:-1] + "2"
+        )
         self._session = session
         self._host = normalize_host(host)
         if (
@@ -216,16 +230,18 @@ class EmsEspClient:
     async def _request(self, method: str, path: str, slot: int | None = None) -> Any:
         """Allow only two read endpoints and a two-digit slot selector POST."""
         if method == "POST":
-            if path != SWITCHTIME_PATH or type(slot) is not int or not 0 <= slot < SLOT_COUNT:
+            if path != self.switchtime_path or type(slot) is not int or not 0 <= slot < SLOT_COUNT:
                 raise ValueError("Only read selectors for slots 00 through 41 are allowed")
             payload = {"value": f"{slot:02d}"}
-        elif method == "GET" and path in (SWITCHTIME_PATH, PROGRAM_PATH) and slot is None:
+        elif method == "GET" and path in (self.switchtime_path, PROGRAM_PATH) and slot is None:
             payload = None
         else:
             raise ValueError("Unsupported API operation")
         return await self._http_request(method, path, payload)
 
-    async def _http_request(self, method: str, path: str, payload: dict | None) -> Any:
+    async def _http_request(
+        self, method: str, path: str, payload: dict | None, *, metadata: bool = False
+    ) -> Any:
         """Keep transport errors sanitized for both reads and writes."""
         try:
             async with self._session.request(
@@ -236,6 +252,8 @@ class EmsEspClient:
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
                 allow_redirects=False,
             ) as response:
+                if metadata and response.status == 404:
+                    return None
                 if response.status in (401, 403):
                     raise AuthenticationError("API key rejected")
                 if not 200 <= response.status < 300:
@@ -251,6 +269,8 @@ class EmsEspClient:
                     data = json.loads(body)
                 except ValueError, UnicodeError:
                     raise InvalidResponse("Gateway returned invalid JSON") from None
+                if metadata:
+                    return data
                 if isinstance(data, dict):
                     data = data.get("value")
                 if not isinstance(data, str) or not data:
@@ -261,10 +281,10 @@ class EmsEspClient:
 
     async def _read_slot(self, index: int) -> ScheduleSlot:
         """Select a slot once and wait for a response with the matching ID."""
-        await self._request("POST", SWITCHTIME_PATH, index)
+        await self._request("POST", self.switchtime_path, index)
         for attempt in range(SLOT_ATTEMPTS):
             await asyncio.sleep(SETTLE_DELAY)
-            raw = await self._request("GET", SWITCHTIME_PATH)
+            raw = await self._request("GET", self.switchtime_path)
             try:
                 return parse_slot(index, raw)
             except SlotMismatch:
@@ -290,13 +310,25 @@ class EmsEspClient:
                 slots = tuple([await self._read_slot(index) for index in range(SLOT_COUNT)])
                 if await self._request("GET", PROGRAM_PATH) != program:
                     raise InvalidResponse("Active program changed during polling")
-                return ScheduleSnapshot(slots, program, datetime.now(UTC))
+                return ScheduleSnapshot(slots, program, datetime.now(UTC), self.schedule_program)
         except TimeoutError:
             raise CommunicationError("Schedule polling timed out") from None
 
     async def async_write_slot(self, slot: ScheduleSlot) -> None:
         """Send one validated slot exactly once; verification is a separate full pass."""
         self._require_transaction()
-        await self._http_request("POST", SWITCHTIME_PATH, {"value": slot_value(slot)})
+        await self._http_request("POST", self.switchtime_path, {"value": slot_value(slot)})
         # Pace bus commands without adding per-slot REST verification requests.
         await asyncio.sleep(SETTLE_DELAY)
+
+    async def async_supports_own2(self) -> bool:
+        """Probe cached metadata only; this does not select or write a bus slot."""
+        data = await self._http_request("GET", SWITCHTIME_PATH[:-1] + "2", None, metadata=True)
+        return (
+            isinstance(data, dict)
+            and data.get("name") == "switchtime2"
+            and data.get("circuit") == "hc1"
+            and data.get("type") == "string"
+            and data.get("readable") is True
+            and data.get("writeable") is True
+        )

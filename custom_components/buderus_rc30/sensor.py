@@ -77,7 +77,8 @@ class Rc30Sensor(CoordinatorEntity[Rc30Coordinator], SensorEntity):
         data = self.coordinator.data
         return {
             "heating_circuit": 1,
-            "schedule_program": "own 1",
+            "schedule_program": self.coordinator.schedule_program,
+            "supports_own2": self.coordinator.supports_own2,
             "active_program": data.active_program,
             "capacity": SLOT_COUNT,
             "free_slots": SLOT_COUNT - data.occupied_count,

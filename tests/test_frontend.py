@@ -30,7 +30,9 @@ async def test_static_card_registration(hass, frontend_setup):
     with patch.object(hass.http, "async_register_static_paths", new_callable=AsyncMock) as paths:
         assert await async_setup(hass, {})
     configs = paths.call_args.args[0]
-    assert len(configs) == 1
+    assert len(configs) == 2
+    assert configs[1].url_path == "/buderus_rc30/localization.js"
+    assert configs[1].cache_headers is False
     assert configs[0].url_path == CARD_PATH
     path = Path(configs[0].path)
     assert path.name == "buderus-rc30-schedule-card.js"

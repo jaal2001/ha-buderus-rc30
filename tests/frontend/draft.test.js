@@ -143,14 +143,13 @@ Deno.test("actual source schedule changes pause an existing draft", () => {
   entity.attributes.slots[0].time = "00:10";
   assert(draftBlockReason(entity, draft)?.includes("geändert"));
 });
-Deno.test("offline, future, inactive and malformed sources block editing", () => {
+Deno.test("offline, future and malformed sources block editing", () => {
   for (
     const mutate of [
       (entity) => entity.state = "unavailable",
       (entity) =>
         entity.attributes.verified_at = new Date(Date.now() + 10 * 60_000)
           .toISOString(),
-      (entity) => entity.attributes.active_program = "own 2",
       (entity) => entity.attributes.slots.pop(),
     ]
   ) {
@@ -160,4 +159,11 @@ Deno.test("offline, future, inactive and malformed sources block editing", () =>
     assert(draftBlockReason(entity, draft));
   }
   assert(draftBlockReason(null, null));
+});
+
+Deno.test("identical slots from a different bank cannot replace a draft baseline", () => {
+  const entity = source();
+  const draft = createDraft(entity.attributes, entity.state);
+  entity.attributes.schedule_program = "own 2";
+  assert(draftBlockReason(entity, draft));
 });

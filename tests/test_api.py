@@ -320,3 +320,80 @@ async def test_fresh_save_pass_changes_cached_slot_before_complete_scan():
                 result = await client.async_read_locked(fresh=True)
             assert [call.args[0] for call in read.await_args_list] == [41, *range(42)]
             assert len(result.slots) == 42
+
+
+async def test_own2_has_an_independent_42_slot_endpoint_and_never_activates_program():
+    """Select, verify and mutate only bank two while own one stays active."""
+    switch2 = SWITCH[:-1] + "2"
+    with aioresponses() as responses, patch("custom_components.buderus_rc30.api.SETTLE_DELAY", 0):
+        responses.get(PROGRAM, payload={"value": "own 1"}, repeat=2)
+        for index in range(42):
+            responses.post(switch2, status=204)
+            responses.get(switch2, payload={"value": f"{index:02d} not_set"})
+        responses.post(switch2, status=204)
+        async with aiohttp.ClientSession() as session:
+            client = EmsEspClient(session, HOST, "test-key", schedule_program="own 2")
+            result = await client.async_read_schedule()
+            async with client.async_transaction():
+                await client.async_write_slot(parse_slot(0, "00 mo 06:00 on"))
+        assert result.schedule_program == "own 2"
+        assert result.active_program == "own 1"
+        assert len(result.slots) == 42
+        assert ("POST", URL(PROGRAM)) not in responses.requests
+        assert ("POST", URL(SWITCH)) not in responses.requests
+        assert responses.requests[("POST", URL(switch2))][-1].kwargs["json"] == {
+            "value": "00 mo 06:00 on"
+        }
+
+
+@pytest.mark.parametrize(
+    "metadata, supported",
+    [
+        (
+            {
+                "name": "switchtime2",
+                "circuit": "hc1",
+                "type": "string",
+                "readable": True,
+                "writeable": True,
+            },
+            True,
+        ),
+        (
+            {
+                "name": "switchtime2",
+                "circuit": "hc1",
+                "type": "string",
+                "readable": True,
+                "writeable": False,
+            },
+            False,
+        ),
+        (
+            {
+                "name": "switchtime1",
+                "circuit": "hc1",
+                "type": "string",
+                "readable": True,
+                "writeable": True,
+            },
+            False,
+        ),
+    ],
+)
+async def test_own2_detection_requires_writable_metadata_but_no_selected_value(metadata, supported):
+    """A metadata-only request must never select a slot or issue a bus command."""
+    with aioresponses() as responses:
+        responses.get(SWITCH[:-1] + "2", payload=metadata)
+        async with aiohttp.ClientSession() as session:
+            assert await EmsEspClient(session, HOST, "test-key").async_supports_own2() is supported
+        assert len(responses.requests) == 1
+        assert all(method == "GET" for method, _ in responses.requests)
+
+
+async def test_own2_missing_endpoint_is_unsupported():
+    """Original RC30 variants may not expose bank two."""
+    with aioresponses() as responses:
+        responses.get(SWITCH[:-1] + "2", status=404)
+        async with aiohttp.ClientSession() as session:
+            assert not await EmsEspClient(session, HOST, "test-key").async_supports_own2()

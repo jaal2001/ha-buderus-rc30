@@ -137,7 +137,7 @@ Deno.test("invalid day, mode, time and slot types are rejected", () => {
 });
 Deno.test("source program and circuit cannot silently change", () => {
   for (
-    const change of [{ schedule_program: "own 2" }, { heating_circuit: 2 }, {
+    const change of [{ schedule_program: "own 3" }, { heating_circuit: 2 }, {
       capacity: 43,
     }]
   ) {

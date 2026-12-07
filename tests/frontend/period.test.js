@@ -1,6 +1,8 @@
 /** Verify range editing preserves the rest of the cyclic week and physical slots. */
 import {
+  addDraftPeriod,
   changeDraftPeriod,
+  copyDraftDay,
   createDraft,
   dayHeatingPeriods,
   draftAttributes,
@@ -175,5 +177,121 @@ Deno.test("sequential day edits preserve every other day's full heating ranges",
         equal(dayHeatingPeriods(current, other), before[other]);
       }
     }
+  }
+});
+
+Deno.test("a setback interval splits heating locally and preserves all other days", () => {
+  const original = ordinary();
+  const saved = JSON.stringify(original);
+  const next = addDraftPeriod(original, 0, "07:00", "08:00", "off");
+  equal(dayHeatingPeriods(next, 0), [{ start: 360, end: 420 }, {
+    start: 480,
+    end: 540,
+  }]);
+  equal(dayHeatingPeriods(next, 1), dayHeatingPeriods(original, 1));
+  equal(draftAttributes(next).free_slots, 36);
+  equal(JSON.stringify(original), saved);
+});
+Deno.test("setback can span several heating ranges while unchanged setback is a no-op", () => {
+  const original = changeDraftPeriod(ordinary(), 0, null, "10:00", "12:00");
+  const next = addDraftPeriod(original, 0, "08:00", "11:00", "off");
+  equal(dayHeatingPeriods(next, 0), [{ start: 360, end: 480 }, {
+    start: 660,
+    end: 720,
+  }]);
+  equal(addDraftPeriod(original, 0, "09:00", "10:00", "off"), original);
+  equal(
+    dayHeatingPeriods(addDraftPeriod(original, 0, "00:00", "24:00", "off"), 0),
+    [],
+  );
+});
+Deno.test("setback at midnight and Sunday wrap preserves adjacent days", () => {
+  const original = draft([["su", "22:00", "on"], ["mo", "02:00", "off"]]);
+  const monday = addDraftPeriod(original, 0, "00:00", "01:00", "off");
+  equal(dayHeatingPeriods(monday, 0), [{ start: 60, end: 120 }]);
+  equal(dayHeatingPeriods(monday, 6), dayHeatingPeriods(original, 6));
+  const sunday = addDraftPeriod(original, 6, "23:00", "24:00", "off");
+  equal(dayHeatingPeriods(sunday, 6), [{ start: 1320, end: 1380 }]);
+  equal(dayHeatingPeriods(sunday, 0), dayHeatingPeriods(original, 0));
+});
+Deno.test("typed additions enforce slot capacity, valid types and atomic input rejection", () => {
+  const days = ["mo", "tu", "we", "th", "fr", "sa", "su"];
+  const full = draft(
+    Array.from(
+      { length: 42 },
+      (
+        _,
+        index,
+      ) => [
+        days[Math.floor(index / 6)],
+        `${String(index % 6).padStart(2, "0")}:00`,
+        index % 2 ? "off" : "on",
+      ],
+    ),
+  );
+  const saved = JSON.stringify(full);
+  throws(() => addDraftPeriod(full, 0, "00:10", "00:20", "off"));
+  equal(JSON.stringify(full), saved);
+  for (
+    const [from, to, mode] of [["07:01", "08:00", "off"], [
+      "09:00",
+      "08:00",
+      "off",
+    ], ["07:00", "08:00", "invalid"]]
+  ) {
+    throws(() => addDraftPeriod(ordinary(), 0, from, to, mode));
+  }
+  equal(
+    dayHeatingPeriods(addDraftPeriod(ordinary(), 0, "10:00", "11:00", "on"), 0),
+    [{ start: 360, end: 540 }, { start: 600, end: 660 }],
+  );
+});
+
+Deno.test("day copies preserve source and unselected days including the week boundary", () => {
+  const original = draft([["su", "22:00", "on"], ["mo", "02:00", "off"], [
+    "mo",
+    "06:00",
+    "on",
+  ], ["mo", "09:00", "off"]]);
+  const saved = JSON.stringify(original);
+  const next = copyDraftDay(original, 0, [1, 6]);
+  for (const day of [1, 6]) {
+    equal(dayHeatingPeriods(next, day), dayHeatingPeriods(original, 0));
+  }
+  for (const day of [0, 2, 3, 4, 5]) {
+    equal(dayHeatingPeriods(next, day), dayHeatingPeriods(original, day));
+  }
+  equal(JSON.stringify(original), saved);
+});
+Deno.test("copy rejects a final plan above 42 without partially replacing targets", () => {
+  const original = draft(
+    Array.from(
+      { length: 8 },
+      (
+        _,
+        i,
+      ) => ["mo", `${String(i).padStart(2, "0")}:00`, i % 2 ? "off" : "on"],
+    ),
+  );
+  const saved = JSON.stringify(original);
+  throws(() => copyDraftDay(original, 0, [1, 2, 3, 4, 5, 6]));
+  equal(JSON.stringify(original), saved);
+  const next = copyDraftDay(original, 0, [1, 2, 3, 4]);
+  equal(next.slots.filter((slot) => slot.occupied).length, 40);
+});
+Deno.test("copy frees all replaced points before allocating a final full 42-slot plan", () => {
+  const days = ["mo", "tu", "we", "th", "fr", "sa", "su"];
+  const original = draft(
+    days.flatMap((day, index) =>
+      (index ? [0, 2, 4, 6, 8, 10] : [0, 1, 3, 5, 7, 9]).map((
+        hour,
+        i,
+      ) => [day, `${String(hour).padStart(2, "0")}:00`, i % 2 ? "off" : "on"])
+    ),
+  );
+  const next = copyDraftDay(original, 0, [1, 2, 3, 4, 5, 6]);
+  equal(next.slots.filter((slot) => slot.occupied).length, 42);
+  for (let day = 0; day < 7; day++) {
+    equal(dayHeatingPeriods(next, day), dayHeatingPeriods(original, 0));
   }
 });

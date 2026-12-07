@@ -29,6 +29,7 @@ class Gateway:
             + [ScheduleSlot(index) for index in range(2, 42)]
         )
         self.program = "own 1"
+        self.schedule_program = "own 1"
         self.reads = 0
         self.writes = []
         self.actions = []
@@ -46,7 +47,7 @@ class Gateway:
         self.reads += 1
         if self.reads in self.fail_reads:
             raise CommunicationError("Secret transport detail")
-        return ScheduleSnapshot(self.slots, self.program, datetime.now(UTC))
+        return ScheduleSnapshot(self.slots, self.program, datetime.now(UTC), self.schedule_program)
 
     async def async_write_slot(self, slot):
         if self.before_write:
@@ -279,3 +280,30 @@ async def test_final_storage_failure_never_reports_clean_success(setup_writer):
     assert result["state"] == "recovery_required" and result["error"] == "backup_failed"
     assert result["can_restore"]
     assert (await writer.store.async_load())["before"] == before
+
+
+async def test_inactive_own2_saves_and_restores_only_its_recorded_bank(hass, setup_writer):
+    """Bank selection is independent of the currently active heating program."""
+    original, gateway, before, target = setup_writer
+    gateway.schedule_program = "own 2"
+    coordinator = original.coordinator
+    coordinator.schedule_program = "own 2"
+    coordinator.data = ScheduleSnapshot(gateway.slots, "own 1", datetime.now(UTC), "own 2")
+    writer = ScheduleWriter(hass, "own2-entry", coordinator)
+    gateway.actions = ["apply", "fail"]
+    await writer.async_save("bank2", before, target)
+    assert writer.record["schedule_program"] == "own 2"
+    assert writer.record["active_program"] == "own 1"
+    assert writer.status()["can_restore"]
+    await writer.async_restore("bank2")
+    assert [slot.as_dict() for slot in gateway.slots] == before
+    assert gateway.program == "own 1"
+
+
+async def test_mismatched_bank_snapshot_is_rejected_before_any_write(setup_writer):
+    """A slot-identical snapshot from another bank must never pass preflight."""
+    writer, gateway, before, target = setup_writer
+    gateway.schedule_program = "own 2"
+    await writer.async_save("wrong-bank", before, target)
+    assert writer.record["error"] == "program_changed"
+    assert not gateway.writes

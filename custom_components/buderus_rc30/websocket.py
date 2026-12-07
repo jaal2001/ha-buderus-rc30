@@ -33,7 +33,7 @@ def _writer(hass: HomeAssistant, entity_id: str) -> ScheduleWriter:
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register once during integration setup."""
-    for command in (ws_save, ws_status, ws_restore, ws_refresh):
+    for command in (ws_save, ws_status, ws_restore, ws_refresh, ws_programs, ws_select_program):
         websocket_api.async_register_command(hass, command)
 
 
@@ -41,6 +41,13 @@ async def _execute(hass, connection, msg, operation: str) -> None:
     """Keep errors stable and leave background transactions running on disconnect."""
     try:
         writer = _writer(hass, msg["entity_id"])
+        if (
+            operation != "status"
+            and msg.get("schedule_program", "own 1") != writer.schedule_program
+        ):
+            raise SaveError("program_changed")
+        if operation != "status" and writer.coordinator.refreshing:
+            raise SaveError("busy")
         if operation != "status" and msg.get("confirmed") is not True:
             raise SaveError("confirmation_required")
         if operation == "save":
@@ -63,6 +70,7 @@ async def _execute(hass, connection, msg, operation: str) -> None:
         probatio.Required("expected_slots"): [dict],
         probatio.Required("slots"): [dict],
         probatio.Required("confirmed"): bool,
+        probatio.Optional("schedule_program", default="own 1"): probatio.In(("own 1", "own 2")),
     }
 )
 @websocket_api.async_response
@@ -95,6 +103,7 @@ async def ws_status(
         probatio.Required("entity_id"): str,
         probatio.Required("request_id"): str,
         probatio.Required("confirmed"): bool,
+        probatio.Optional("schedule_program", default="own 1"): probatio.In(("own 1", "own 2")),
     }
 )
 @websocket_api.async_response
@@ -110,6 +119,7 @@ async def ws_restore(
     {
         probatio.Required("type"): "buderus_rc30/refresh",
         probatio.Required("entity_id"): str,
+        probatio.Optional("schedule_program", default="own 1"): probatio.In(("own 1", "own 2")),
     }
 )
 @websocket_api.async_response
@@ -119,7 +129,49 @@ async def ws_refresh(
     """Explicitly read all slots, without changing the draft or writing any slot."""
     try:
         writer = _writer(hass, msg["entity_id"])
+        if msg.get("schedule_program", "own 1") != writer.schedule_program:
+            raise SaveError("program_changed")
         await writer.coordinator.async_refresh_schedule()
         connection.send_result(msg["id"], {"refreshed": True})
     except SaveError as err:
         connection.send_error(msg["id"], err.code, "Schedule refresh could not be completed")
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {probatio.Required("type"): "buderus_rc30/programs", probatio.Required("entity_id"): str}
+)
+@websocket_api.async_response
+async def ws_programs(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Explicitly discover the optional second bank without issuing bus selectors."""
+    try:
+        writer = _writer(hass, msg["entity_id"])
+        await writer.coordinator.async_detect_programs()
+        connection.send_result(msg["id"], {"supports_own2": writer.coordinator.supports_own2})
+    except SaveError, EmsEspError:
+        connection.send_error(
+            msg["id"], "probe_failed", "Program capabilities could not be verified"
+        )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        probatio.Required("type"): "buderus_rc30/select_program",
+        probatio.Required("entity_id"): str,
+        probatio.Required("schedule_program"): probatio.In(("own 1", "own 2")),
+    }
+)
+@websocket_api.async_response
+async def ws_select_program(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Choose which bank this config entry reads and edits, without activating it."""
+    try:
+        writer = _writer(hass, msg["entity_id"])
+        await writer.coordinator.async_select_program(msg["schedule_program"])
+        connection.send_result(msg["id"], {"schedule_program": msg["schedule_program"]})
+    except SaveError as err:
+        connection.send_error(msg["id"], err.code, "Schedule program could not be selected")

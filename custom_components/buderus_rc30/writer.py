@@ -34,6 +34,7 @@ class ScheduleWriter:
     def __init__(self, hass: HomeAssistant, entry_id: str, coordinator: Rc30Coordinator):
         self.coordinator = coordinator
         self.client = coordinator.client
+        self.schedule_program = getattr(coordinator, "schedule_program", "own 1")
         self.store = Store(hass, 1, f"{DOMAIN}_save_{entry_id}", private=True, atomic_writes=True)
         self.record: dict[str, Any] = {"state": "idle"}
         self.busy = False
@@ -53,6 +54,8 @@ class ScheduleWriter:
                 return
             if not isinstance(saved, dict) or not isinstance(saved.get("request_id"), str):
                 raise ValueError
+            if saved.get("schedule_program", "own 1") not in ("own 1", "own 2"):
+                raise ValueError
             decode_slots(saved["before"])
             decode_slots(saved["target"], require_nonempty=True)
             if saved.get("observed") is not None:
@@ -70,6 +73,7 @@ class ScheduleWriter:
         """Return progress, without exposing the private fallback schedule."""
         return {
             "state": self.record.get("state", "idle"),
+            "schedule_program": self.record.get("schedule_program", "own 1"),
             "request_id": self.record.get("request_id"),
             "error": self.record.get("error"),
             "completed": self.record.get("completed", 0),
@@ -107,6 +111,8 @@ class ScheduleWriter:
         if not request_id or len(request_id) > 64:
             raise SaveError("invalid_request")
         if request_id == self.record.get("request_id"):
+            if self.record.get("schedule_program", "own 1") != self.schedule_program:
+                raise SaveError("request_conflict")
             if self.record.get("expected", self.record.get("before")) != [
                 slot.as_dict() for slot in expected
             ] or self.record.get("target") != [slot.as_dict() for slot in target]:
@@ -124,6 +130,7 @@ class ScheduleWriter:
         self.backup_valid = False
         self.record = {
             "state": "preflight",
+            "schedule_program": self.schedule_program,
             "request_id": request_id,
             "total": len(changes),
             "completed": 0,
@@ -135,7 +142,11 @@ class ScheduleWriter:
         try:
             async with self.client.async_transaction(), asyncio.timeout(600):
                 current = await self.client.async_read_locked(fresh=True)
-                if current.active_program != "own 1":
+                if (
+                    current.schedule_program != self.schedule_program
+                    or current.active_program
+                    != getattr(getattr(self.coordinator, "data", None), "active_program", "own 1")
+                ):
                     raise SaveError("program_changed")
                 if current.slots != expected:
                     await self.coordinator.async_accept_snapshot(current)
@@ -143,6 +154,7 @@ class ScheduleWriter:
                 self.record.update(
                     before=[slot.as_dict() for slot in current.slots],
                     target=[slot.as_dict() for slot in target],
+                    active_program=current.active_program,
                     observed=None,
                     created_at=datetime.now(UTC).isoformat(),
                     state="writing",
@@ -166,7 +178,11 @@ class ScheduleWriter:
                     actual = await self.client.async_read_locked(fresh=True)
                     self.record["observed"] = [slot.as_dict() for slot in actual.slots]
                     await self.coordinator.async_accept_snapshot(actual)
-                    if actual.active_program == "own 1" and actual.slots == target:
+                    if (
+                        actual.schedule_program == self.schedule_program
+                        and actual.active_program == self.record["active_program"]
+                        and actual.slots == target
+                    ):
                         return await self._finish("succeeded")
                     error = error or "verification_failed"
                 except EmsEspError:
@@ -204,6 +220,8 @@ class ScheduleWriter:
             raise SaveError("busy")
         if not self.status()["can_restore"] or request_id != self.record.get("request_id"):
             raise SaveError("backup_invalid")
+        if self.record.get("schedule_program", "own 1") != self.schedule_program:
+            raise SaveError("program_changed")
         before = decode_slots(self.record["before"])
         target = decode_slots(self.record["target"], require_nonempty=True)
         observed = (
@@ -217,7 +235,10 @@ class ScheduleWriter:
             async with self.client.async_transaction(), asyncio.timeout(600):
                 self._phase("preflight")
                 actual = await self.client.async_read_locked(fresh=True)
-                if actual.active_program != "own 1":
+                if (
+                    actual.schedule_program != self.schedule_program
+                    or actual.active_program != self.record.get("active_program", "own 1")
+                ):
                     raise SaveError("program_changed")
                 if observed is not None:
                     if actual.slots != observed:
@@ -247,7 +268,11 @@ class ScheduleWriter:
                     final = await self.client.async_read_locked(fresh=True)
                     self.record["observed"] = [slot.as_dict() for slot in final.slots]
                     await self.coordinator.async_accept_snapshot(final)
-                    if final.active_program == "own 1" and final.slots == before:
+                    if (
+                        final.schedule_program == self.schedule_program
+                        and final.active_program == self.record.get("active_program", "own 1")
+                        and final.slots == before
+                    ):
                         return await self._finish("rolled_back")
                     error = error or "verification_failed"
                 except EmsEspError:
