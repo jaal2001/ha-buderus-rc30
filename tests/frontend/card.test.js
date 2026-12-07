@@ -791,3 +791,79 @@ Deno.test("a new card cannot claim polling is off while the old backend is still
     "Mixed versions need an explicit restart explanation",
   );
 });
+
+Deno.test("each heating period has a separate visible delete button before opening its editor", () => {
+  const card = monday();
+  let html = card.shadowRoot.innerHTML;
+  assert(
+    (html.match(/class="action period-delete"/g) ?? []).length === 1,
+    "Expected one delete button beside the initial heating period",
+  );
+  assert(
+    html.includes(
+      'aria-label="Heizzeit 06:00 bis 09:00 löschen">Löschen</button>',
+    ),
+    "Delete needs visible text and an accessible period label",
+  );
+  assert(
+    html.includes('</button><button class="action period-delete"'),
+    "Delete must be a sibling of the edit button, never nested inside it",
+  );
+  applyRange(card, "period-add", undefined, "10:00", "11:00");
+  html = card.shadowRoot.innerHTML;
+  assert(
+    (html.match(/class="action period-delete"/g) ?? []).length === 2,
+    "Every heating period needs its own delete button",
+  );
+  assert(
+    html.includes('data-action="period-remove" data-index="1"'),
+    "New period delete must target its own index",
+  );
+});
+
+Deno.test("row delete click waits for Apply, allows Cancel and stays local with Undo", () => {
+  const card = monday();
+  const live = JSON.stringify(card._hass.states);
+  const clickDelete = () =>
+    card.shadowRoot.listeners.get("click")({
+      target: {
+        closest: (selector) =>
+          selector === "button[data-action]"
+            ? {
+              dataset: { action: "period-remove", index: "0" },
+              disabled: false,
+            }
+            : null,
+      },
+    });
+  clickDelete();
+  assert(
+    card._pointForm?.kind === "delete-period",
+    "Row delete must open the removal confirmation",
+  );
+  assert(
+    dayHeatingPeriods(card._draft, 0).length === 1,
+    "Click must not delete before Apply",
+  );
+  card._handleAction("cancel-point");
+  assert(
+    card._confirmPointCancel && dayHeatingPeriods(card._draft, 0).length === 1,
+    "Cancel must preserve the heating period",
+  );
+  card._handleAction("discard-point");
+  clickDelete();
+  card._applyPoint();
+  assert(
+    dayHeatingPeriods(card._draft, 0).length === 0 && card._dialogDay === 0,
+    "Apply must remove only the local period and retain day context",
+  );
+  assert(
+    JSON.stringify(card._hass.states) === live,
+    "Deletion must not mutate live data or write before Save",
+  );
+  card._handleAction("undo");
+  assert(
+    dayHeatingPeriods(card._draft, 0).length === 1,
+    "Undo must restore the deleted period",
+  );
+});

@@ -498,6 +498,11 @@ const CSS = `
   .period-row { display:flex; align-items:center; justify-content:space-between; gap:12px;
     width:100%; padding:15px 12px; border:0; border-bottom:1px solid var(--divider-color,#dfe5e9);
     background:transparent; color:inherit; font:inherit; font-size:14px; cursor:pointer; text-align:left; }
+  .heating-row { display:flex; align-items:stretch; gap:8px;
+    border-bottom:1px solid var(--divider-color,#dfe5e9); }
+  .heating-row .period-row { flex:1; min-width:0; border-bottom:0; flex-wrap:wrap; row-gap:4px; }
+  .period-delete { align-self:center; flex-shrink:0; margin-right:4px;
+    color:var(--error-color,#b33b35); }
   .period-row:hover { background:var(--rc30-track); }
   .period-row .phase { font-size:12px; color:var(--secondary-text-color,#64717a); }
   .period-row .phase.on { color:var(--rc30-on); }
@@ -512,7 +517,7 @@ const CSS = `
 
 // The fallback base lets the data functions run in a DOM-free test environment.
 const ElementBase = globalThis.HTMLElement ?? class {};
-const CARD_VERSION = "0.6.1";
+const CARD_VERSION = "0.6.2";
 
 export class BuderusRc30ScheduleCard extends ElementBase {
   constructor() {
@@ -1475,13 +1480,15 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           this._pointForm.periodIndex === periodIndex &&
           ["period", "delete-period"].includes(this._pointForm.kind)
         ) return this._periodFormMarkup(disabled);
-        return `<button class="period-row" type="button" data-action="period-edit" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
+        return `<div class="heating-row"><button class="period-row" type="button" data-action="period-edit" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
           formatMinute(period.start)
         } bis ${formatMinute(period.end)} bearbeiten"><span>${
           formatMinute(period.start)
         } – ${
           formatMinute(period.end)
-        }</span><span class="phase on">Heizzeit · Bearbeiten</span></button>`;
+        }</span><span class="phase on">Heizzeit · Bearbeiten</span></button><button class="action period-delete" type="button" data-action="period-remove" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
+          formatMinute(period.start)
+        } bis ${formatMinute(period.end)} löschen">Löschen</button></div>`;
       }
       if (
         this._pointForm?.dayIndex === day &&
@@ -1572,7 +1579,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       escapeHtml(point.to)
     }" required ${disabled}></label></div><p class="hint">10-Minuten-Schritte · Ende bis 24:00</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button>${
       point.periodIndex !== null
-        ? `<button class="action" type="button" data-action="period-remove" data-index="${point.periodIndex}" ${disabled}>− Heizzeit</button>`
+        ? `<button class="action" type="button" data-action="period-remove" data-index="${point.periodIndex}" ${disabled}>Löschen</button>`
         : ""
     }</div></form>`;
   }

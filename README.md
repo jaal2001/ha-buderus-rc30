@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.6.1
+# Buderus RC30 Schedule — v0.6.2
 
 Home Assistant custom integration for the **HC1, own 1** switching schedule
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
@@ -154,7 +154,9 @@ move through the week; a dot identifies days with applied, unsaved changes.
 - Click a setback row or **+ Heizzeit** to prepare a new heating range. Overlaps
   are rejected; touching heating ranges merge. At most 42 physical switch slots
   may be occupied, including any midnight boundaries required by the edit.
-- **− Heizzeit** prepares removal of a range and also requires **Apply**.
+- Each heating range has its own **Löschen** button directly beside its row.
+  Clicking it prepares removal of that range and requires **Apply**. **Cancel**
+  keeps the range; only **Save** transfers an applied removal to the heater.
   **Rückgängig** restores up to 42 recent draft actions. An unchanged Apply creates
   no additional undo entry.
 - Applied changes retain the selected day and dialog scroll position. **Wochenvorschau**
