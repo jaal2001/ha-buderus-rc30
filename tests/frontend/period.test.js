@@ -1,5 +1,6 @@
 /** Verify range editing preserves the rest of the cyclic week and physical slots. */
 import {
+  addDraftPeriod,
   changeDraftPeriod,
   createDraft,
   dayHeatingPeriods,
@@ -176,4 +177,71 @@ Deno.test("sequential day edits preserve every other day's full heating ranges",
       }
     }
   }
+});
+
+Deno.test("a setback interval splits heating locally and preserves all other days", () => {
+  const original = ordinary();
+  const saved = JSON.stringify(original);
+  const next = addDraftPeriod(original, 0, "07:00", "08:00", "off");
+  equal(dayHeatingPeriods(next, 0), [{ start: 360, end: 420 }, {
+    start: 480,
+    end: 540,
+  }]);
+  equal(dayHeatingPeriods(next, 1), dayHeatingPeriods(original, 1));
+  equal(draftAttributes(next).free_slots, 36);
+  equal(JSON.stringify(original), saved);
+});
+Deno.test("setback can span several heating ranges while unchanged setback is a no-op", () => {
+  const original = changeDraftPeriod(ordinary(), 0, null, "10:00", "12:00");
+  const next = addDraftPeriod(original, 0, "08:00", "11:00", "off");
+  equal(dayHeatingPeriods(next, 0), [{ start: 360, end: 480 }, {
+    start: 660,
+    end: 720,
+  }]);
+  equal(addDraftPeriod(original, 0, "09:00", "10:00", "off"), original);
+  equal(
+    dayHeatingPeriods(addDraftPeriod(original, 0, "00:00", "24:00", "off"), 0),
+    [],
+  );
+});
+Deno.test("setback at midnight and Sunday wrap preserves adjacent days", () => {
+  const original = draft([["su", "22:00", "on"], ["mo", "02:00", "off"]]);
+  const monday = addDraftPeriod(original, 0, "00:00", "01:00", "off");
+  equal(dayHeatingPeriods(monday, 0), [{ start: 60, end: 120 }]);
+  equal(dayHeatingPeriods(monday, 6), dayHeatingPeriods(original, 6));
+  const sunday = addDraftPeriod(original, 6, "23:00", "24:00", "off");
+  equal(dayHeatingPeriods(sunday, 6), [{ start: 1320, end: 1380 }]);
+  equal(dayHeatingPeriods(sunday, 0), dayHeatingPeriods(original, 0));
+});
+Deno.test("typed additions enforce slot capacity, valid types and atomic input rejection", () => {
+  const days = ["mo", "tu", "we", "th", "fr", "sa", "su"];
+  const full = draft(
+    Array.from(
+      { length: 42 },
+      (
+        _,
+        index,
+      ) => [
+        days[Math.floor(index / 6)],
+        `${String(index % 6).padStart(2, "0")}:00`,
+        index % 2 ? "off" : "on",
+      ],
+    ),
+  );
+  const saved = JSON.stringify(full);
+  throws(() => addDraftPeriod(full, 0, "00:10", "00:20", "off"));
+  equal(JSON.stringify(full), saved);
+  for (
+    const [from, to, mode] of [["07:01", "08:00", "off"], [
+      "09:00",
+      "08:00",
+      "off",
+    ], ["07:00", "08:00", "invalid"]]
+  ) {
+    throws(() => addDraftPeriod(ordinary(), 0, from, to, mode));
+  }
+  equal(
+    dayHeatingPeriods(addDraftPeriod(ordinary(), 0, "10:00", "11:00", "on"), 0),
+    [{ start: 360, end: 540 }, { start: 600, end: 660 }],
+  );
 });

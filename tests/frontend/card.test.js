@@ -867,3 +867,75 @@ Deno.test("row delete click waits for Apply, allows Cancel and stays local with 
     "Undo must restore the deleted period",
   );
 });
+
+Deno.test("new interval type can select setback and only Apply changes the local schedule", () => {
+  const { card, calls } = adminCard();
+  const original = JSON.stringify(card._draft);
+  card._handleAction("period-add");
+  assert(
+    card.shadowRoot.innerHTML.includes('data-point-field="mode"') &&
+      card.shadowRoot.innerHTML.includes('value="off"'),
+    "New interval must offer both types",
+  );
+  card.shadowRoot.listeners.get("input")({
+    target: { dataset: { pointField: "mode" }, value: "off" },
+  });
+  assert(
+    card._pointForm.from === "06:00" && card._pointForm.to === "09:00",
+    "Untouched setback suggestions should use heating times",
+  );
+  card._pointForm.from = "07:00";
+  card._pointForm.to = "08:00";
+  assert(
+    JSON.stringify(card._draft) === original,
+    "Changing type/input must not apply prematurely",
+  );
+  card._applyPoint();
+  assert(
+    JSON.stringify(dayHeatingPeriods(card._draft, 0)) ===
+      '[{"start":360,"end":420},{"start":480,"end":540}]',
+    "Setback must split the heating range",
+  );
+  assert(
+    calls.length === 0 && card._dialogDay === 0,
+    "Apply must stay local in the selected day",
+  );
+});
+Deno.test("switching interval type preserves manually entered times", () => {
+  const card = monday();
+  card._handleAction("period-add");
+  const input = (field, value) =>
+    card.shadowRoot.listeners.get("input")({
+      target: { dataset: { pointField: field }, value },
+    });
+  input("from", "07:00");
+  input("to", "08:00");
+  input("mode", "off");
+  assert(
+    card._pointForm.from === "07:00" && card._pointForm.to === "08:00",
+    "Type selection lost entered times",
+  );
+  card._handleAction("cancel-point");
+  assert(
+    card._confirmPointCancel && dayHeatingPeriods(card._draft, 0).length === 1,
+    "Cancel must protect the pending typed interval",
+  );
+});
+Deno.test("a fully heated day can still add a setback interval", () => {
+  const card = monday();
+  applyRange(card, "period-edit", "0", "00:00", "24:00");
+  card._handleAction("period-add");
+  assert(
+    card._pointForm?.mode === "off" &&
+      card.shadowRoot.innerHTML.includes('data-point-field="mode"'),
+    "A full heating day must offer setback creation",
+  );
+  card._pointForm.from = "12:00";
+  card._pointForm.to = "13:00";
+  card._applyPoint();
+  assert(
+    JSON.stringify(dayHeatingPeriods(card._draft, 0)) ===
+      '[{"start":0,"end":720},{"start":780,"end":1440}]',
+    "Full-day heating was not split correctly",
+  );
+});

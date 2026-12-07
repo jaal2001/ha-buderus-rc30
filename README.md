@@ -151,8 +151,12 @@ move through the week; a dot identifies days with applied, unsaved changes.
 - Click an orange range or its row to edit **Von** / **Bis** directly in that row.
   **Apply** confirms both boundaries together into the local draft. Times use
   ten-minute increments and allow an end of `24:00`.
-- Click a setback row or **+ Heizzeit** to prepare a new heating range. Overlaps
-  are rejected; touching heating ranges merge. At most 42 physical switch slots
+- Click **+ Zeitraum** to add a range and select **Heizzeit** or **Absenkzeit**
+  in the **Art** field. Clicking a setback row opens the same form.
+  A heating range adds heating; a setback range shortens, splits or removes
+  heating within its selected times. Untouched time suggestions adapt to the
+  selected type; manually entered times are preserved when switching type.
+  Overlapping heating additions are rejected; touching heating ranges merge. At most 42 physical switch slots
   may be occupied, including any midnight boundaries required by the edit.
 - Each heating range has its own **Löschen** button directly beside its row.
   Clicking it prepares removal of that range and requires **Apply**. **Cancel**

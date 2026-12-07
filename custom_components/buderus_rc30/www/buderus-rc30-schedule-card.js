@@ -266,6 +266,34 @@ export function changeDraftPeriod(draft, dayIndex, periodIndex, from, to) {
     if (previous?.end === period.start) previous.end = period.end;
     else merged.push({ ...period });
   }
+  return rebuildDayPeriods(draft, dayIndex, merged);
+}
+
+/** Add a typed interval; setback subtracts from heating without changing other days. */
+export function addDraftPeriod(draft, dayIndex, from, to, mode) {
+  if (mode === "on") return changeDraftPeriod(draft, dayIndex, null, from, to);
+  if (mode !== "off") {
+    throw new Error("Bitte Heizzeit oder Absenkzeit auswählen.");
+  }
+  const start = parseMinute(from);
+  const end = parseMinute(to);
+  if (start >= end) {
+    throw new Error(
+      "Das Ende muss nach dem Beginn liegen. Über Mitternacht bitte beide Tage bearbeiten.",
+    );
+  }
+  const periods = dayHeatingPeriods(draft, dayIndex).flatMap((period) => {
+    if (period.end <= start || period.start >= end) return [{ ...period }];
+    const parts = [];
+    if (period.start < start) parts.push({ start: period.start, end: start });
+    if (period.end > end) parts.push({ start: end, end: period.end });
+    return parts;
+  });
+  return rebuildDayPeriods(draft, dayIndex, periods);
+}
+
+function rebuildDayPeriods(draft, dayIndex, merged) {
+  const original = dayHeatingPeriods(draft, dayIndex);
   if (JSON.stringify(original) === JSON.stringify(merged)) return draft;
   const attrs = draftAttributes(draft);
   const before = buildWeek(attrs, String(42 - attrs.free_slots));
@@ -507,6 +535,7 @@ const CSS = `
   .period-row .phase { font-size:12px; color:var(--secondary-text-color,#64717a); }
   .period-row .phase.on { color:var(--rc30-on); }
   .period-form .fields { grid-template-columns:1fr 1fr; }
+  .period-type { grid-column:1 / -1; }
   .dialog-footer { padding:14px 24px 18px; border-top:1px solid var(--divider-color,#dfe5e9); background:inherit; }
   .dialog-footer .toolbar { margin-top:0; justify-content:flex-end; }
   .dialog-status { margin:10px 0; font-size:12px; color:var(--secondary-text-color,#64717a); }
@@ -549,6 +578,23 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       if (field && this._pointForm && !this._operationLocked()) {
         this._pointForm[field] = event.target.value;
         this._confirmSave = false;
+        if (["from", "to"].includes(field)) this._pointForm.rangeTouched = true;
+        if (field === "mode" && this._pointForm.periodIndex === null) {
+          if (!this._pointForm.rangeTouched) {
+            const attrs = draftAttributes(this._draft);
+            const intervals = buildWeek(attrs, String(42 - attrs.free_slots))
+              .days[this._dialogDay]?.intervals ?? [];
+            const suggested = intervals.find((interval) =>
+              interval.mode !== this._pointForm.mode
+            );
+            if (suggested) {
+              this._pointForm.from = formatMinute(suggested.start);
+              this._pointForm.to = formatMinute(suggested.end);
+            }
+          }
+          this._render();
+          return;
+        }
         const reason = this._saveBlockReason();
         for (
           const button of this.shadowRoot.querySelectorAll?.(
@@ -1272,19 +1318,19 @@ export class BuderusRc30ScheduleCard extends ElementBase {
                 .days[this._dialogDay]?.intervals ??
                 [{ start: 0, end: 1440, mode: "off" }];
               const gapIndex = index === undefined
-                ? intervals.findIndex((period) => period.mode === "off")
+                ? Math.max(
+                  0,
+                  intervals.findIndex((period) => period.mode === "off"),
+                )
                 : Number(index);
               const gap = intervals[gapIndex];
-              if (!gap || gap.mode !== "off") {
-                throw new Error(
-                  "Dieser Tag ist bereits vollständig mit Heizzeiten belegt.",
-                );
-              }
+              if (!gap) throw new Error("Zeitraum nicht gefunden.");
               this._pointForm = {
                 kind: "period",
                 periodIndex: null,
                 dayIndex: this._dialogDay,
                 gapIndex,
+                mode: gap.mode === "off" ? "on" : "off",
                 from: formatMinute(gap.start),
                 to: formatMinute(gap.end),
               };
@@ -1362,13 +1408,24 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       if (!["period", "delete-period"].includes(this._pointForm.kind)) {
         throw new Error("Ungültige Zeitraum-Eingabe.");
       }
-      this._remember(changeDraftPeriod(
-        this._draft,
-        this._pointForm.dayIndex,
-        this._pointForm.periodIndex,
-        this._pointForm.kind === "delete-period" ? null : this._pointForm.from,
-        this._pointForm.kind === "delete-period" ? null : this._pointForm.to,
-      ));
+      const point = this._pointForm;
+      this._remember(
+        point.kind === "period" && point.periodIndex === null
+          ? addDraftPeriod(
+            this._draft,
+            point.dayIndex,
+            point.from,
+            point.to,
+            point.mode,
+          )
+          : changeDraftPeriod(
+            this._draft,
+            point.dayIndex,
+            point.periodIndex,
+            point.kind === "delete-period" ? null : point.from,
+            point.kind === "delete-period" ? null : point.to,
+          ),
+      );
       this._pointForm = null;
       this._draftError = null;
       this._confirmPointCancel = false;
@@ -1467,6 +1524,11 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     );
     let heatingIndex = -1;
     const rows = intervals.map((interval, intervalIndex) => {
+      if (
+        this._pointForm?.dayIndex === day &&
+        this._pointForm.periodIndex === null &&
+        this._pointForm.gapIndex === intervalIndex
+      ) return this._periodFormMarkup(disabled);
       // Merge consecutive on transitions into a single editable heating range.
       if (interval.mode === "on") {
         const periodIndex = periods.findIndex((period) =>
@@ -1490,18 +1552,13 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           formatMinute(period.start)
         } bis ${formatMinute(period.end)} löschen">Löschen</button></div>`;
       }
-      if (
-        this._pointForm?.dayIndex === day &&
-        this._pointForm.periodIndex === null &&
-        this._pointForm.gapIndex === intervalIndex
-      ) return this._periodFormMarkup(disabled);
-      return `<button class="period-row" type="button" data-action="period-add" data-index="${intervalIndex}" ${disabled} aria-label="Heizzeit im Bereich ${
+      return `<button class="period-row" type="button" data-action="period-add" data-index="${intervalIndex}" ${disabled} aria-label="Zeitraum im Bereich ${
         formatMinute(interval.start)
-      } bis ${formatMinute(interval.end)} hinzufügen"><span>${
+      } bis ${formatMinute(interval.end)} anlegen"><span>${
         formatMinute(interval.start)
       } – ${
         formatMinute(interval.end)
-      }</span><span class="phase">Absenkzeit · + Heizzeit</span></button>`;
+      }</span><span class="phase">Absenkzeit · + Zeitraum</span></button>`;
     }).join("");
     return `<dialog class="day-dialog" aria-labelledby="rc30-day-title"><div class="dialog-shell">
       <header class="dialog-header"><h2 id="rc30-day-title">${
@@ -1556,10 +1613,8 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     }
         ${rows}
         <div class="toolbar"><button class="action primary" type="button" data-action="period-add" ${
-      blocked || !intervals.some((interval) => interval.mode === "off")
-        ? "disabled"
-        : ""
-    }>+ Heizzeit</button><button class="action" type="button" data-action="undo" ${
+      blocked ? "disabled" : ""
+    }>+ Zeitraum</button><button class="action" type="button" data-action="undo" ${
       blocked || !this._history.length ? "disabled" : ""
     }>Rückgängig</button></div>
       </div><footer class="dialog-footer">${this._refreshButton()}<div class="toolbar"><button class="action" type="button" data-action="preview">Wochenvorschau</button><button class="action" type="button" data-action="discard">Cancel</button>${this._saveButton()}</div>${this._saveHint()}</footer>
@@ -1572,8 +1627,16 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       return `<form class="point-form period-form"><h3>Heizzeit entfernen?</h3><p>${point.from} – ${point.to}</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button></div></form>`;
     }
     return `<form class="point-form period-form"><h3>${
-      point.periodIndex === null ? "Neue Heizzeit" : "Heizzeit ändern"
-    }</h3><div class="fields"><label>Von<input type="text" inputmode="numeric" maxlength="5" data-point-field="from" value="${
+      point.periodIndex === null ? "Neuer Zeitraum" : "Heizzeit ändern"
+    }</h3><div class="fields">${
+      point.periodIndex === null
+        ? `<label class="period-type">Art<select data-point-field="mode" ${disabled}><option value="on" ${
+          point.mode === "on" ? "selected" : ""
+        }>Heizzeit</option><option value="off" ${
+          point.mode === "off" ? "selected" : ""
+        }>Absenkzeit</option></select></label>`
+        : ""
+    }<label>Von<input type="text" inputmode="numeric" maxlength="5" data-point-field="from" value="${
       escapeHtml(point.from)
     }" required ${disabled}></label><label>Bis<input type="text" inputmode="numeric" maxlength="5" data-point-field="to" value="${
       escapeHtml(point.to)
