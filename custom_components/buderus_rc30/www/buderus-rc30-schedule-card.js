@@ -1,5 +1,5 @@
-import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.0";
-import { translations } from "./localization.js?v=0.8.0";
+import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.1";
+import { translations } from "./localization.js?v=0.8.1";
 import {
   addDraftPeriod,
   buildWeek,
@@ -16,7 +16,7 @@ import {
   LABELS,
   localClock,
   resolveEntity,
-} from "./schedule.js?v=0.8.0";
+} from "./schedule.js?v=0.8.1";
 export {
   addDraftPeriod,
   buildWeek,
@@ -32,13 +32,13 @@ export {
   localClock,
   resolveEntity,
   scheduleFingerprint,
-} from "./schedule.js?v=0.8.0";
+} from "./schedule.js?v=0.8.1";
 import {
   joinHtml,
   LocalizedElement,
   raw,
   setHtml,
-} from "./rendering.js?v=0.8.0";
+} from "./rendering.js?v=0.8.1";
 
 /** Bundled RC30 week view, local drafts and explicitly confirmed backend commands. */
 
@@ -130,18 +130,22 @@ const CSS = `
   .period-row { display:flex; align-items:center; justify-content:space-between; gap:12px;
     width:100%; padding:15px 12px; border:0; border-bottom:1px solid var(--divider-color,#dfe5e9);
     background:transparent; color:inherit; font:inherit; font-size:14px; cursor:pointer; text-align:left; }
-  .heating-row { display:flex; align-items:stretch; gap:8px;
+  .heating-row { display:flex; align-items:center; justify-content:space-between;
+    flex-wrap:wrap; gap:8px; padding:7px 4px 7px 12px;
     border-bottom:1px solid var(--divider-color,#dfe5e9); }
-  .heating-row .period-row { flex:1; min-width:0; border-bottom:0; flex-wrap:wrap; row-gap:4px; }
-  .period-delete { align-self:center; flex-shrink:0; margin-right:4px;
-    color:var(--error-color,#b33b35); }
+  .period-details { display:flex; flex:1; align-items:center; justify-content:space-between;
+    flex-wrap:wrap; gap:4px 12px; font-size:14px; padding-right:8px; }
+  .period-details .phase { font-size:12px; color:var(--rc30-on); }
+  .period-actions { display:flex; gap:8px; margin-inline-start:auto; }
+  .period-delete { color:var(--error-color,#b33b35); }
   .period-row:hover { background:var(--rc30-track); }
   .period-row .phase { font-size:12px; color:var(--secondary-text-color,#64717a); }
-  .period-row .phase.on { color:var(--rc30-on); }
   .period-form .fields { grid-template-columns:1fr 1fr; }
   .period-type { grid-column:1 / -1; }
   .dialog-footer { padding:14px 24px 18px; border-top:1px solid var(--divider-color,#dfe5e9); background:inherit; }
   .dialog-footer .toolbar { margin-top:0; justify-content:flex-end; }
+  .dialog-footer .schedule-tools ~ .toolbar { margin-top:8px; }
+  .schedule-tools { align-items:center; }
   .dialog-status { margin:10px 0; font-size:12px; color:var(--secondary-text-color,#64717a); }
   .day-dialog .point-form { margin:0; border-radius:8px; }
   @media (max-width:380px) { .body { padding:18px 14px; } h2 { font-size:21px; }
@@ -149,7 +153,7 @@ const CSS = `
 `;
 
 const TAG = "buderus-rc30-schedule-card";
-const CARD_VERSION = "0.8.0";
+const CARD_VERSION = "0.8.1";
 
 export class BuderusRc30ScheduleCard extends LocalizedElement {
   constructor() {
@@ -484,7 +488,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       this
         ._l`<style>${raw(CSS)}</style><ha-card><div class="body">
       <p class="eyebrow">Buderus RC30 · Heizkreis 1</p>
-      ${this._programControls()}${this._refreshButton()}
+      ${this._scheduleTools()}
       <div class="heading"><h2>${(this._config.title ??
         this._t("Wochenprogramm"))}</h2>
         <span class="badge">${
@@ -543,27 +547,44 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
     }
   }
 
-  _programControls() {
+  _scheduleTools() {
     if (!this._admin()) return "";
     const attrs = this._currentEntity()?.attributes;
-    if (!attrs) return "";
-    const control = attrs.supports_own2 === true
+    const busy = this._refreshing || attrs?.refreshing;
+    const locked = busy || this._operationLocked();
+    const control = !attrs
+      ? ""
+      : attrs.supports_own2 === true
       ? this._l`<label>Programmspeicher <select data-schedule-program ${
-        this._operationLocked() ? "disabled" : ""
+        locked ? "disabled" : ""
       }>${
         joinHtml(["own 1", "own 2"].map((program) =>
           this._l`<option value="${program}" ${
             attrs.schedule_program === program ? "selected" : ""
           }>${program}</option>`
         ))
-      }</select></label><p class="hint">Auswahl für diese Einrichtung; aktiviert kein Heizungsprogramm.</p>`
+      }</select></label>`
       : attrs.supports_own2 === false
       ? ""
       : this
         ._l`<button class="action" type="button" data-action="detect-programs" ${
-        this._operationLocked() ? "disabled" : ""
+        locked ? "disabled" : ""
       }>Programme prüfen</button>`;
-    return this._l`<div class="toolbar">${control}</div>${
+    return this
+      ._l`<div class="toolbar schedule-tools">${control}<button class="action" type="button" data-action="refresh-schedule" ${
+      locked ? "disabled" : ""
+    }>${
+      busy ? this._t("Wird aktualisiert …") : this._t("Aktualisieren")
+    }</button></div>${
+      attrs?.supports_own2 === true
+        ? this
+          ._l`<p class="hint">Auswahl für diese Einrichtung; aktiviert kein Heizungsprogramm.</p>`
+        : ""
+    }${
+      this._refreshNotice
+        ? this._l`<p class="notice" role="status">${this._refreshNotice}</p>`
+        : ""
+    }${
       this._programNotice
         ? this._l`<p class="notice" role="status">${(this._programNotice)}</p>`
         : ""
@@ -643,22 +664,6 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       this._selecting || this._saving || this._uncertain ||
         this._saveStatus?.busy,
     );
-  }
-
-  _refreshButton() {
-    if (!this._admin()) return "";
-    const busy = this._refreshing ||
-      this._currentEntity()?.attributes.refreshing;
-    return this
-      ._l`<div class="toolbar"><button class="action" type="button" data-action="refresh-schedule" ${
-      busy || this._operationLocked() ? "disabled" : ""
-    }>${
-      busy ? this._t("Wird aktualisiert …") : this._t("Aktualisieren")
-    }</button></div>${
-      this._refreshNotice
-        ? this._l`<p class="notice" role="status">${(this._refreshNotice)}</p>`
-        : ""
-    }`;
   }
 
   async _refreshSchedule() {
@@ -1421,16 +1426,10 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
           this._pointForm.periodIndex === periodIndex &&
           ["period", "delete-period"].includes(this._pointForm.kind)
         ) return this._periodFormMarkup(disabled);
+        const from = formatMinute(period.start);
+        const to = formatMinute(period.end);
         return this
-          ._l`<div class="heating-row"><button class="period-row" type="button" data-action="period-edit" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
-          formatMinute(period.start)
-        } bis ${formatMinute(period.end)} bearbeiten"><span>${
-          formatMinute(period.start)
-        } – ${
-          formatMinute(period.end)
-        }</span><span class="phase on">Heizzeit · Bearbeiten</span></button><button class="action period-delete" type="button" data-action="period-remove" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${
-          formatMinute(period.start)
-        } bis ${formatMinute(period.end)} löschen">Löschen</button></div>`;
+          ._l`<div class="heating-row"><div class="period-details"><span>${from} – ${to}</span><span class="phase">Heizzeit</span></div><div class="period-actions"><button class="action period-edit" type="button" data-action="period-edit" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${from} bis ${to} bearbeiten">Bearbeiten</button><button class="action period-delete" type="button" data-action="period-remove" data-index="${periodIndex}" ${disabled} aria-label="Heizzeit ${from} bis ${to} löschen">Löschen</button></div></div>`;
       }
       return this
         ._l`<button class="period-row" type="button" data-action="period-add" data-index="${intervalIndex}" ${disabled} aria-label="Zeitraum im Bereich ${
@@ -1505,7 +1504,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
     }>+ Zeitraum</button><button class="action" type="button" data-action="undo" ${
       blocked || !this._history.length ? "disabled" : ""
     }>Rückgängig</button></div>
-      </div><footer class="dialog-footer">${this._programControls()}${this._refreshButton()}<div class="toolbar"><button class="action" type="button" data-action="preview">Wochenvorschau</button><button class="action" type="button" data-action="discard">Cancel</button>${this._saveButton()}</div>${this._saveHint()}</footer>
+      </div><footer class="dialog-footer">${this._scheduleTools()}<div class="toolbar"><button class="action" type="button" data-action="preview">Wochenvorschau</button><button class="action" type="button" data-action="discard">Cancel</button>${this._saveButton()}</div>${this._saveHint()}</footer>
     </div></dialog>`;
   }
 

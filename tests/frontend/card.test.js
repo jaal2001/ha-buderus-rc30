@@ -790,7 +790,7 @@ Deno.test("a new card cannot claim polling is off while the old backend is still
   );
 });
 
-Deno.test("each heating period has a separate visible delete button before opening its editor", () => {
+Deno.test("each heating period has visible sibling Edit and Delete buttons", () => {
   const card = monday();
   let html = card.shadowRoot.innerHTML;
   assert(
@@ -804,6 +804,12 @@ Deno.test("each heating period has a separate visible delete button before openi
     "Delete needs visible text and an accessible period label",
   );
   assert(
+    html.includes(
+      'aria-label="Heizzeit 06:00 bis 09:00 bearbeiten">Bearbeiten</button>',
+    ),
+    "Edit needs visible text and an accessible period label",
+  );
+  assert(
     html.includes('</button><button class="action period-delete"'),
     "Delete must be a sibling of the edit button, never nested inside it",
   );
@@ -812,6 +818,12 @@ Deno.test("each heating period has a separate visible delete button before openi
   assert(
     (html.match(/class="action period-delete"/g) ?? []).length === 2,
     "Every heating period needs its own delete button",
+  );
+  assert(
+    html.includes(
+      'class="action period-edit" type="button" data-action="period-edit" data-index="1"',
+    ),
+    "New period edit button must target its own index",
   );
   assert(
     html.includes('data-action="period-remove" data-index="1"'),
@@ -1097,5 +1109,19 @@ Deno.test("notices and removal confirmation automatically encode untrusted value
   assert(
     html.includes("&lt;svg") && html.includes("&lt;img"),
     "Hostile values were not preserved as text",
+  );
+});
+
+Deno.test("program check and refresh share one toolbar in the day footer", () => {
+  const { card } = adminCard();
+  card._render();
+  const footer =
+    card.shadowRoot.innerHTML.split('<footer class="dialog-footer">')[1];
+  const toolbar =
+    footer.split('<div class="toolbar schedule-tools">')[1].split("</div>")[0];
+  assert(
+    toolbar.includes('data-action="detect-programs"') &&
+      toolbar.includes('data-action="refresh-schedule"'),
+    "Program check and refresh must be siblings in the same toolbar",
   );
 });

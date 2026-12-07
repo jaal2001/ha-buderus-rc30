@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.8.0
+# Buderus RC30 Schedule — v0.8.1
 
 Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
