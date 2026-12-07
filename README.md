@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.7.0
+# Buderus RC30 Schedule — v0.8.0
 
 Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
@@ -50,6 +50,18 @@ field masks the key but does not encrypt Home Assistant backups. Protect those
 backups. No credentials, local hostnames or real schedule fixtures belong in Git.
 Use HTTP only on a trusted local network, or HTTPS with a trusted certificate.
 TLS verification is enabled; redirects are rejected.
+
+**HTTP sends the API key unencrypted on every request.** An attacker who can
+observe or intercept that network traffic can reuse the key with its EMS-ESP
+permissions, including writes. A trusted VLAN reduces exposure but does not
+provide encryption. Use an `https://` origin with a trusted certificate when
+available, including a properly secured local reverse proxy if the gateway cannot
+serve TLS. The proxy-to-gateway leg remains HTTP unless separately secured. TLS
+support already exists; certificate checking is never disabled by this integration.
+HTTP remains supported for local EMS-ESP installations.
+
+Version 0.8.0's findings, fixes, external-review assessment and remaining limits
+are recorded in [the security and quality review](docs/review-0.8.0.md).
 
 ## Sensors
 
@@ -297,7 +309,8 @@ The frontend locks editing during an operation. A browser disconnect does not
 cancel the Home Assistant background transaction; reconnecting queries local
 status instead of repeating writes. An interrupted Home Assistant operation is
 recognized from its persistent journal after restart and requires a decision.
-Unloading the integration waits for an active operation to finish. Keep the
+Unloading the integration blocks new operations and waits for active writes,
+manual reads and metadata checks to finish. Keep the
 integration installed and connected until recovery is resolved.
 
 A journal with invalid contents blocks writes rather than silently discarding

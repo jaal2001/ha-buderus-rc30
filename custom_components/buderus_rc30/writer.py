@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .coordinator import Rc30Coordinator
+
+_LOGGER = logging.getLogger(__name__)
 
 TERMINAL = {"idle", "succeeded", "rolled_back", "rejected"}
 
@@ -106,9 +109,11 @@ class ScheduleWriter:
 
     async def _async_save(self, request_id: str, expected_raw: list, target_raw: list) -> dict:
         """Apply only the final slot differences, with no per-Apply REST traffic."""
+        if self.coordinator.closing or self.coordinator.refreshing:
+            raise SaveError("busy")
         expected = decode_slots(expected_raw)
         target = decode_slots(target_raw, require_nonempty=True)
-        if not request_id or len(request_id) > 64:
+        if not isinstance(request_id, str) or not request_id or len(request_id) > 64:
             raise SaveError("invalid_request")
         if request_id == self.record.get("request_id"):
             if self.record.get("schedule_program", "own 1") != self.schedule_program:
@@ -193,6 +198,8 @@ class ScheduleWriter:
             self._phase("recovery_required" if armed else "rejected", error="interrupted")
             raise
         except Exception as err:
+            if not isinstance(err, (SaveError, EmsEspError, OSError, TimeoutError)):
+                _LOGGER.error("Unexpected RC30 operation failure (%s)", type(err).__name__)
             code = (
                 err.code
                 if isinstance(err, SaveError)
@@ -216,7 +223,7 @@ class ScheduleWriter:
 
     async def _async_restore(self, request_id: str) -> dict:
         """Restore after consent, but refuse to overwrite newer unrelated changes."""
-        if self.busy:
+        if self.busy or self.coordinator.closing or self.coordinator.refreshing:
             raise SaveError("busy")
         if not self.status()["can_restore"] or request_id != self.record.get("request_id"):
             raise SaveError("backup_invalid")
@@ -283,6 +290,8 @@ class ScheduleWriter:
             self._phase("recovery_required", error="interrupted")
             raise
         except Exception as err:
+            if not isinstance(err, (SaveError, EmsEspError, OSError, TimeoutError)):
+                _LOGGER.error("Unexpected RC30 operation failure (%s)", type(err).__name__)
             code = err.code if isinstance(err, SaveError) else "restore_failed"
             return await self._finish("recovery_required", code)
         finally:

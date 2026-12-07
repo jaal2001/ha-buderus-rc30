@@ -160,3 +160,11 @@ Deno.test("Home Assistant's timezone determines day and current-time marker", ()
     minute: 210,
   });
 });
+
+Deno.test("final line terminators cannot masquerade as canonical slot ids or times", () => {
+  for (const [field, value] of [["slot", "00\n"], ["time", "06:00\n"]]) {
+    const attrs = attributes([["mo", "06:00", "on"]]);
+    attrs.slots[0][field] = value;
+    throws(() => buildWeek(attrs, "1"));
+  }
+});

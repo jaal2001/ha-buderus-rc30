@@ -1,544 +1,46 @@
+import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.0";
+import { translations } from "./localization.js?v=0.8.0";
 import {
-  localizedTemplate,
-  resolveLanguage,
-  translate,
-  translations,
-} from "./localization.js?v=0.7.0";
+  addDraftPeriod,
+  buildWeek,
+  changeDraftPeriod,
+  copyDraftDay,
+  createDraft,
+  DAY_MINUTES,
+  dayHeatingPeriods,
+  DAYS,
+  draftAttributes,
+  draftBlockReason,
+  draftChanges,
+  formatMinute,
+  LABELS,
+  localClock,
+  resolveEntity,
+} from "./schedule.js?v=0.8.0";
+export {
+  addDraftPeriod,
+  buildWeek,
+  changeDraft,
+  changeDraftPeriod,
+  copyDraftDay,
+  createDraft,
+  dayHeatingPeriods,
+  draftAttributes,
+  draftBlockReason,
+  draftChanges,
+  formatMinute,
+  localClock,
+  resolveEntity,
+  scheduleFingerprint,
+} from "./schedule.js?v=0.8.0";
+import {
+  joinHtml,
+  LocalizedElement,
+  raw,
+  setHtml,
+} from "./rendering.js?v=0.8.0";
 
 /** Bundled RC30 week view, local drafts and explicitly confirmed backend commands. */
-
-const DAYS = ["mo", "tu", "we", "th", "fr", "sa", "su"];
-const LABELS = [
-  "Montag",
-  "Dienstag",
-  "Mittwoch",
-  "Donnerstag",
-  "Freitag",
-  "Samstag",
-  "Sonntag",
-];
-const DAY_MINUTES = 1440;
-const WEEK_MINUTES = 7 * DAY_MINUTES;
-const TAG = "buderus-rc30-schedule-card";
-
-/** Validate all physical slots before deriving any heating intervals. */
-export function buildWeek(attributes, state) {
-  if (
-    attributes.heating_circuit !== 1 ||
-    !["own 1", "own 2"].includes(attributes.schedule_program) ||
-    attributes.capacity !== 42 || !Array.isArray(attributes.slots) ||
-    attributes.slots.length !== 42
-  ) {
-    throw new Error(
-      "Der Sensor enthält kein vollständiges HC1-Programm mit 42 Slots.",
-    );
-  }
-  const seen = new Set();
-  const events = [];
-  for (const slot of attributes.slots) {
-    if (typeof slot.slot !== "string" || !/^[0-9]{2}$/.test(slot.slot)) {
-      throw new Error("Ungültige Slotnummer.");
-    }
-    const index = Number(slot.slot);
-    if (index > 41 || seen.has(index)) {
-      throw new Error("Doppelte oder ungültige Slotnummer.");
-    }
-    seen.add(index);
-    if (slot.occupied === false) {
-      if (slot.day !== null || slot.time !== null || slot.mode !== null) {
-        throw new Error("Ein leerer Slot enthält widersprüchliche Daten.");
-      }
-      continue;
-    }
-    if (
-      slot.occupied !== true || !DAYS.includes(slot.day) ||
-      !["on", "off"].includes(slot.mode)
-    ) {
-      throw new Error("Nicht unterstützter Schaltpunkt.");
-    }
-    if (
-      typeof slot.time !== "string" || !/^[0-9]{2}:[0-9]{2}$/.test(slot.time)
-    ) {
-      throw new Error("Ungültige Schaltzeit.");
-    }
-    const [hour, minute] = slot.time.split(":").map(Number);
-    if (
-      hour > 24 || minute > 59 || minute % 10 || (hour === 24 && minute !== 0)
-    ) {
-      throw new Error("Ungültige Schaltzeit.");
-    }
-    events.push({
-      minute: (DAYS.indexOf(slot.day) * DAY_MINUTES + hour * 60 + minute) %
-        WEEK_MINUTES,
-      mode: slot.mode,
-    });
-  }
-  if (
-    String(events.length) !== String(state) ||
-    attributes.free_slots !== 42 - events.length
-  ) {
-    throw new Error("Slotanzahl und Sensorzustand stimmen nicht überein.");
-  }
-  if (!events.length) return { days: [], occupied: 0 };
-  events.sort((left, right) => left.minute - right.minute);
-  const distinct = [];
-  for (const event of events) {
-    const previous = distinct.at(-1);
-    if (previous?.minute === event.minute) {
-      if (previous.mode !== event.mode) {
-        throw new Error("Widersprüchliche Schaltpunkte zur selben Zeit.");
-      }
-    } else distinct.push(event);
-  }
-  let mode = distinct.at(-1).mode;
-  const days = DAYS.map((day, dayIndex) => {
-    const start = dayIndex * DAY_MINUTES;
-    const intervals = [];
-    let cursor = 0;
-    for (const event of distinct) {
-      if (event.minute < start || event.minute >= start + DAY_MINUTES) continue;
-      const end = event.minute - start;
-      if (end > cursor) intervals.push({ start: cursor, end, mode });
-      cursor = end;
-      mode = event.mode;
-    }
-    if (cursor < DAY_MINUTES) {
-      intervals.push({ start: cursor, end: DAY_MINUTES, mode });
-    }
-    return { day, intervals };
-  });
-  return { days, occupied: events.length };
-}
-
-/** Resolve an explicit entity or exactly one matching schedule sensor. */
-export function resolveEntity(states, configured) {
-  if (configured) return configured;
-  const matches = Object.entries(states).filter(([id, entity]) =>
-    id.startsWith("sensor.") &&
-    ["own 1", "own 2"].includes(entity.attributes?.schedule_program) &&
-    entity.attributes?.heating_circuit === 1 &&
-    Array.isArray(entity.attributes?.slots)
-  ).map(([id]) => id);
-  if (matches.length !== 1) {
-    throw new Error(
-      matches.length
-        ? "Mehrere RC30-Sensoren gefunden. Bitte im Karteneditor einen auswählen."
-        : "Kein RC30-Programmsensor gefunden. Bitte im Karteneditor einen auswählen.",
-    );
-  }
-  return matches[0];
-}
-
-/** Use Home Assistant's timezone, including DST, rather than the browser's zone. */
-export function localClock(now, timeZone) {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone,
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(now);
-  const get = (type) => parts.find((part) => part.type === type)?.value;
-  return {
-    day: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(
-      get("weekday"),
-    ),
-    minute: Number(get("hour")) * 60 + Number(get("minute")),
-  };
-}
-
-export function formatMinute(value) {
-  return `${String(Math.floor(value / 60)).padStart(2, "0")}:${
-    String(value % 60).padStart(2, "0")
-  }`;
-}
-
-/** Ignore poll timestamps when detecting changes to the actual source schedule. */
-export function scheduleFingerprint(attributes) {
-  return JSON.stringify([
-    attributes.schedule_program,
-    [...attributes.slots].sort((a, b) => Number(a.slot) - Number(b.slot)).map((
-      { slot, occupied, day, time, mode },
-    ) => [slot, occupied, day, time, mode]),
-  ]);
-}
-
-export function createDraft(attributes, state) {
-  buildWeek(attributes, state);
-  return {
-    base: structuredClone(attributes),
-    slots: attributes.slots.map((slot) => ({ ...slot })),
-    fingerprint: scheduleFingerprint(attributes),
-  };
-}
-
-export function draftAttributes(draft) {
-  const occupied = draft.slots.filter((slot) => slot.occupied).length;
-  return { ...draft.base, slots: draft.slots, free_slots: 42 - occupied };
-}
-
-/** Return a new draft only after validating the complete resulting week. */
-export function changeDraft(draft, index, point) {
-  const slots = draft.slots.map((slot) => ({ ...slot }));
-  if (index === null) {
-    if (point === null) throw new Error("Kein Schaltpunkt ausgewählt.");
-    index = slots.filter((slot) =>
-      !slot.occupied
-    ).map((slot) => Number(slot.slot))
-      .sort((a, b) => a - b)[0];
-    if (index === undefined) {
-      throw new Error(
-        "Alle 42 Slots sind belegt. Zuerst einen Schaltpunkt löschen.",
-      );
-    }
-  }
-  if (!Number.isInteger(index) || index < 0 || index > 41) {
-    throw new Error("Ungültiger Schaltpunkt.");
-  }
-  const position = slots.findIndex((slot) => Number(slot.slot) === index);
-  if (position < 0) throw new Error("Schaltpunkt nicht gefunden.");
-  if (point === null && !slots[position].occupied) {
-    throw new Error("Dieser Slot ist bereits leer.");
-  }
-  slots[position] = {
-    slot: String(index).padStart(2, "0"),
-    occupied: point !== null,
-    day: point?.day ?? null,
-    time: point?.time ?? null,
-    mode: point?.mode ?? null,
-  };
-  const result = { ...draft, slots };
-  const attrs = draftAttributes(result);
-  buildWeek(attrs, String(42 - attrs.free_slots));
-  return result;
-}
-
-/** Return continuous heating ranges for a day, including inherited overnight mode. */
-export function dayHeatingPeriods(draft, dayIndex) {
-  if (!Number.isInteger(dayIndex) || dayIndex < 0 || dayIndex > 6) {
-    throw new Error("Ungültiger Tag.");
-  }
-  const attrs = draftAttributes(draft);
-  const day = buildWeek(attrs, String(42 - attrs.free_slots)).days[dayIndex];
-  const periods = [];
-  for (const interval of day?.intervals ?? []) {
-    if (interval.mode !== "on") continue;
-    const previous = periods.at(-1);
-    if (previous?.end === interval.start) previous.end = interval.end;
-    else periods.push({ start: interval.start, end: interval.end });
-  }
-  return periods;
-}
-
-function parseMinute(value) {
-  if (typeof value !== "string" || !/^[0-9]{2}:[0-9]{2}$/.test(value)) {
-    throw new Error("Bitte eine Uhrzeit als HH:MM eingeben.");
-  }
-  const [hour, minute] = value.split(":").map(Number);
-  if (hour > 24 || minute > 59 || minute % 10 || (hour === 24 && minute)) {
-    throw new Error(
-      "Bitte 10-Minuten-Schritte zwischen 00:00 und 24:00 verwenden.",
-    );
-  }
-  return hour * 60 + minute;
-}
-
-/** Rebuild only the selected day's transitions and its midnight boundary. */
-export function changeDraftPeriod(draft, dayIndex, periodIndex, from, to) {
-  const original = dayHeatingPeriods(draft, dayIndex);
-  const periods = original.map((period) => ({ ...period }));
-  if (
-    periodIndex !== null &&
-    (!Number.isInteger(periodIndex) || !periods[periodIndex])
-  ) throw new Error("Zeitraum nicht gefunden.");
-  if (from === null && to === null) {
-    if (periodIndex === null) throw new Error("Kein Zeitraum ausgewählt.");
-    periods.splice(periodIndex, 1);
-  } else {
-    const period = { start: parseMinute(from), end: parseMinute(to) };
-    if (period.start >= period.end) {
-      throw new Error(
-        "Das Ende muss nach dem Beginn liegen. Über Mitternacht bitte beide Tage bearbeiten.",
-      );
-    }
-    if (periodIndex === null) periods.push(period);
-    else periods[periodIndex] = period;
-  }
-  periods.sort((a, b) => a.start - b.start);
-  const merged = [];
-  for (const period of periods) {
-    const previous = merged.at(-1);
-    if (previous && previous.end > period.start) {
-      throw new Error("Heizzeiten dürfen sich nicht überschneiden.");
-    }
-    if (previous?.end === period.start) previous.end = period.end;
-    else merged.push({ ...period });
-  }
-  return rebuildDayPeriods(draft, dayIndex, merged);
-}
-
-/** Add a typed interval; setback subtracts from heating without changing other days. */
-export function addDraftPeriod(draft, dayIndex, from, to, mode) {
-  if (mode === "on") return changeDraftPeriod(draft, dayIndex, null, from, to);
-  if (mode !== "off") {
-    throw new Error("Bitte Heizzeit oder Absenkzeit auswählen.");
-  }
-  const start = parseMinute(from);
-  const end = parseMinute(to);
-  if (start >= end) {
-    throw new Error(
-      "Das Ende muss nach dem Beginn liegen. Über Mitternacht bitte beide Tage bearbeiten.",
-    );
-  }
-  const periods = dayHeatingPeriods(draft, dayIndex).flatMap((period) => {
-    if (period.end <= start || period.start >= end) return [{ ...period }];
-    const parts = [];
-    if (period.start < start) parts.push({ start: period.start, end: start });
-    if (period.end > end) parts.push({ start: end, end: period.end });
-    return parts;
-  });
-  return rebuildDayPeriods(draft, dayIndex, periods);
-}
-
-function rebuildDayPeriods(draft, dayIndex, merged) {
-  const original = dayHeatingPeriods(draft, dayIndex);
-  if (JSON.stringify(original) === JSON.stringify(merged)) return draft;
-  const attrs = draftAttributes(draft);
-  const before = buildWeek(attrs, String(42 - attrs.free_slots));
-  const previousMode =
-    before.days[(dayIndex + 6) % 7]?.intervals.at(-1)?.mode ?? "off";
-  const followingMode = before.days[(dayIndex + 1) % 7]?.intervals[0]?.mode ??
-    "off";
-  const start = dayIndex * DAY_MINUTES;
-  const nextStart = (start + DAY_MINUTES) % WEEK_MINUTES;
-  const effectiveMinute = (slot) => {
-    const [hour, minute] = slot.time.split(":").map(Number);
-    return (DAYS.indexOf(slot.day) * DAY_MINUTES + hour * 60 + minute) %
-      WEEK_MINUTES;
-  };
-  const existingBoundary = (minute, mode) =>
-    draft.slots.some((slot) =>
-      slot.occupied && effectiveMinute(slot) === minute && slot.mode === mode
-    );
-  const desired = new Map();
-  const firstMode = merged[0]?.start === 0 ? "on" : "off";
-  const lastMode = merged.at(-1)?.end === DAY_MINUTES ? "on" : "off";
-  if (previousMode !== firstMode || existingBoundary(start, firstMode)) {
-    desired.set(start, firstMode);
-  }
-  for (const period of merged) {
-    if (period.start > 0) desired.set(start + period.start, "on");
-    if (period.end < DAY_MINUTES) desired.set(start + period.end, "off");
-  }
-  if (
-    lastMode !== followingMode || existingBoundary(nextStart, followingMode)
-  ) {
-    desired.set(nextStart, followingMode);
-  }
-  const slots = draft.slots.map((slot) => {
-    if (!slot.occupied) return { ...slot };
-    const minute = effectiveMinute(slot);
-    if (
-      (minute >= start && minute < start + DAY_MINUTES) || minute === nextStart
-    ) {
-      if (desired.get(minute) !== slot.mode) {
-        return {
-          slot: slot.slot,
-          occupied: false,
-          day: null,
-          time: null,
-          mode: null,
-        };
-      }
-    }
-    return { ...slot };
-  });
-  for (const [minute, mode] of desired) {
-    if (
-      slots.some((slot) =>
-        slot.occupied && effectiveMinute(slot) === minute && slot.mode === mode
-      )
-    ) continue;
-    const empty = slots.filter((slot) =>
-      !slot.occupied
-    ).sort((a, b) => Number(a.slot) - Number(b.slot))[0];
-    if (!empty) {
-      throw new Error(
-        "Für diesen Zeitraum reichen die 42 Slots nicht aus. Bitte zuerst einen Zeitraum entfernen.",
-      );
-    }
-    Object.assign(empty, {
-      occupied: true,
-      day: DAYS[Math.floor(minute / DAY_MINUTES)],
-      time: formatMinute(minute % DAY_MINUTES),
-      mode,
-    });
-  }
-  const result = { ...draft, slots };
-  const afterAttrs = draftAttributes(result);
-  buildWeek(afterAttrs, String(42 - afterAttrs.free_slots));
-  if (
-    JSON.stringify(dayHeatingPeriods(result, dayIndex)) !==
-      JSON.stringify(merged)
-  ) {
-    throw new Error(
-      "Die Tagesvorschau konnte nicht eindeutig erstellt werden.",
-    );
-  }
-  if (before.days.length) {
-    for (let day = 0; day < 7; day++) {
-      if (
-        day !== dayIndex &&
-        JSON.stringify(dayHeatingPeriods(draft, day)) !==
-          JSON.stringify(dayHeatingPeriods(result, day))
-      ) throw new Error("Die Änderung würde einen anderen Tag beeinflussen.");
-    }
-  }
-  return result;
-}
-
-/** Copy a complete day to several targets atomically within the shared 42 slots. */
-export function copyDraftDay(draft, source, targets) {
-  const validDay = (day) => Number.isInteger(day) && day >= 0 && day < 7;
-  if (
-    !validDay(source) || !Array.isArray(targets) || !targets.length ||
-    targets.some((day) => !validDay(day) || day === source) ||
-    new Set(targets).size !== targets.length
-  ) throw new Error("Bitte gültige Zieltage auswählen.");
-  const attrs = draftAttributes(draft);
-  if (!buildWeek(attrs, String(42 - attrs.free_slots)).days.length) {
-    throw new Error("Zuerst einen Tagesplan anlegen.");
-  }
-  const days = DAYS.map((_, day) => dayHeatingPeriods(draft, day));
-  if (
-    targets.every((day) =>
-      JSON.stringify(days[day]) === JSON.stringify(days[source])
-    )
-  ) return draft;
-  const wanted = days.map((periods, day) =>
-    structuredClone(targets.includes(day) ? days[source] : periods)
-  );
-  const desired = new Map();
-  for (let day = 0; day < 7; day++) {
-    const periods = wanted[day];
-    const first = periods[0]?.start === 0 ? "on" : "off";
-    const previous = wanted[(day + 6) % 7].at(-1)?.end === DAY_MINUTES
-      ? "on"
-      : "off";
-    if (first !== previous) desired.set(day * DAY_MINUTES, first);
-    for (const period of periods) {
-      if (period.start > 0) desired.set(day * DAY_MINUTES + period.start, "on");
-      if (period.end < DAY_MINUTES) {
-        desired.set(day * DAY_MINUTES + period.end, "off");
-      }
-    }
-  }
-  if (!desired.size) desired.set(0, wanted[0][0]?.start === 0 ? "on" : "off");
-  const minuteOf = (slot) => {
-    const [hour, minute] = slot.time.split(":").map(Number);
-    return (DAYS.indexOf(slot.day) * DAY_MINUTES + hour * 60 + minute) %
-      WEEK_MINUTES;
-  };
-  const boundaries = new Set(
-    targets.map((day) => ((day + 1) % 7) * DAY_MINUTES),
-  );
-  const slots = draft.slots.map((slot) => {
-    if (!slot.occupied) return { ...slot };
-    const minute = minuteOf(slot);
-    if (
-      (targets.includes(Math.floor(minute / DAY_MINUTES)) ||
-        boundaries.has(minute)) && desired.get(minute) !== slot.mode
-    ) {
-      return {
-        slot: slot.slot,
-        occupied: false,
-        day: null,
-        time: null,
-        mode: null,
-      };
-    }
-    return { ...slot };
-  });
-  const missing = [...desired].filter(([minute, mode]) =>
-    !slots.some((slot) =>
-      slot.occupied && minuteOf(slot) === minute && slot.mode === mode
-    )
-  );
-  const empty = slots.filter((slot) => !slot.occupied).sort((a, b) =>
-    Number(a.slot) - Number(b.slot)
-  );
-  if (missing.length > empty.length) {
-    throw new Error(
-      "Das Kopieren würde die Grenze von 42 Schaltpunkten überschreiten. Bitte weniger Zieltage auswählen oder zuerst Zeiträume entfernen.",
-    );
-  }
-  missing.forEach(([minute, mode], index) =>
-    Object.assign(empty[index], {
-      occupied: true,
-      day: DAYS[Math.floor(minute / DAY_MINUTES)],
-      time: formatMinute(minute % DAY_MINUTES),
-      mode,
-    })
-  );
-  const result = { ...draft, slots };
-  const after = draftAttributes(result);
-  buildWeek(after, String(42 - after.free_slots));
-  if (
-    DAYS.some((_, day) =>
-      JSON.stringify(dayHeatingPeriods(result, day)) !==
-        JSON.stringify(wanted[day])
-    )
-  ) throw new Error("Die Tageskopie würde unerwartete Zeiten verändern.");
-  return result;
-}
-
-export function draftChanges(draft) {
-  return draft.slots.flatMap((slot) => {
-    const before = draft.base.slots.find((original) =>
-      original.slot === slot.slot
-    );
-    return JSON.stringify([
-        before.occupied,
-        before.day,
-        before.time,
-        before.mode,
-      ]) ===
-        JSON.stringify([slot.occupied, slot.day, slot.time, slot.mode])
-      ? []
-      : [{ before, after: slot }];
-  });
-}
-
-export function draftBlockReason(entity, draft, now = Date.now()) {
-  if (!entity || ["unavailable", "unknown"].includes(entity.state)) {
-    return "Live-Daten sind nicht verfügbar. Der Entwurf bleibt erhalten.";
-  }
-  try {
-    buildWeek(entity.attributes, entity.state);
-  } catch {
-    return "Live-Daten sind ungültig. Der Entwurf bleibt erhalten.";
-  }
-  const verified = Date.parse(entity.attributes.verified_at);
-  if (
-    !Number.isFinite(verified) || verified > now + 300_000
-  ) {
-    return "Ein aktueller verifizierter Abruf wird benötigt. Der Entwurf bleibt erhalten.";
-  }
-  if (draft && scheduleFingerprint(entity.attributes) !== draft.fingerprint) {
-    return "Das Heizungsprogramm hat sich seit Entwurfsbeginn geändert. Bitte den Entwurf verwerfen und neu beginnen.";
-  }
-  return null;
-}
-
-function escapeHtml(value) {
-  return String(value).replace(
-    /[&<>"']/g,
-    (character) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        character
-      ],
-  );
-}
 
 const CSS = `
   :host { display:block; min-width:0; max-width:600px; margin-inline:auto;
@@ -646,21 +148,10 @@ const CSS = `
     .meta { font-size:11px; } .footer { flex-direction:column; gap:5px; } }
 `;
 
-// The fallback base lets the data functions run in a DOM-free test environment.
-const ElementBase = globalThis.HTMLElement ?? class {};
-const CARD_VERSION = "0.7.0";
+const TAG = "buderus-rc30-schedule-card";
+const CARD_VERSION = "0.8.0";
 
-export class BuderusRc30ScheduleCard extends ElementBase {
-  _language() {
-    return resolveLanguage(this._config?.language, this._hass?.language);
-  }
-  _t(text) {
-    return translate(text, this._language());
-  }
-  _l(strings, ...values) {
-    return localizedTemplate(this._language(), strings, ...values);
-  }
-
+export class BuderusRc30ScheduleCard extends LocalizedElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -736,9 +227,9 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           const hint
             of this.shadowRoot.querySelectorAll?.("[data-save-hint]") ?? []
         ) {
-          hint.textContent = this._l`${
+          hint.textContent = this._text`${
             reason
-              ? this._l`Save gesperrt: ${reason}`
+              ? this._text`Save gesperrt: ${reason}`
               : this._t("Bereit zum Speichern.")
           } · Karte ${CARD_VERSION}`;
         }
@@ -905,14 +396,13 @@ export class BuderusRc30ScheduleCard extends ElementBase {
             "Entwurfsvorschau – Änderungen sind nur in dieser Karte vorgemerkt. Das Heizungsprogramm bleibt unverändert.",
           ),
         );
-        if (blocked) warnings.push(escapeHtml(this._t(blocked)));
+        if (blocked) warnings.push(this._t(blocked));
       }
       if (active !== program) {
         warnings.push(
           this
-            ._l`Angezeigt wird ${program}. Zuletzt gemeldetes aktives Programm: ${
-            escapeHtml(active ?? this._t("unbekannt"))
-          }.`,
+            ._text`Angezeigt wird ${program}. Zuletzt gemeldetes aktives Programm: ${(active ??
+              this._t("unbekannt"))}.`,
         );
       }
       warnings.push(
@@ -939,45 +429,37 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         );
       }
       content = this._l`
-        <div class="meta"><span>${
-        escapeHtml(
-          active === program
-            ? this._l`Zuletzt ${program} aktiv`
-            : this._l`${program} · gespeichertes Programm`,
-        )
-      }</span>
-          <span>Zuletzt geprüft ${escapeHtml(stamp)}</span></div>
+        <div class="meta"><span>${(active === program
+        ? this._text`Zuletzt ${program} aktiv`
+        : this._text`${program} · gespeichertes Programm`)}</span>
+          <span>Zuletzt geprüft ${stamp}</span></div>
         ${
-        warnings.map((warning) =>
+        joinHtml(warnings.map((warning) =>
           this._l`<p class="notice" role="status">${warning}</p>`
-        ).join("")
+        ))
       }
         ${
-        week.days.length ? this._weekMarkup(week, clock) : this._t(
-          '<p class="notice">Keine Schaltpunkte vorhanden. Daraus lässt sich keine Heizphase ableiten.</p>',
-        )
+        week.days.length ? this._weekMarkup(week, clock) : this
+          ._l`<p class="notice">Keine Schaltpunkte vorhanden. Daraus lässt sich keine Heizphase ableiten.</p>`
       }
         <div class="footer"><span>${week.occupied} / 42 Slots belegt · ${
         42 - week.occupied
       } frei</span>
-          <span>Zeitzone ${escapeHtml(zone)}</span></div>
+          <span>Zeitzone ${zone}</span></div>
           ${
         this._draft ? this._draftPanel(blocked) : this
           ._l`<div class="toolbar"><button class="action" type="button" data-action="start" ${
           blocked ? "disabled" : ""
         }>Heizzeiten bearbeiten</button></div>${
-          blocked
-            ? this._l`<p class="hint">${escapeHtml(this._t(blocked))}</p>`
-            : ""
+          blocked ? this._l`<p class="hint">${(this._t(blocked))}</p>` : ""
         }`
       }`;
     } catch (error) {
       dialogBlocked = this._t(
         "Live-Daten fehlen. Die Bearbeitung ist pausiert; dein Entwurf bleibt erhalten.",
       );
-      content = this._l`<p class="error" role="alert">${
-        escapeHtml(this._t(error.message))
-      }</p>${
+      content = this
+        ._l`<p class="error" role="alert">${(this._t(error.message))}</p>${
         this._draft
           ? this._draftPanel(
             this._t(
@@ -997,22 +479,24 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     );
     const selectionStart = this.shadowRoot.activeElement?.selectionStart;
     const selectionEnd = this.shadowRoot.activeElement?.selectionEnd;
-    this.shadowRoot.innerHTML = this
-      ._l`<style>${CSS}</style><ha-card><div class="body">
+    setHtml(
+      this.shadowRoot,
+      this
+        ._l`<style>${raw(CSS)}</style><ha-card><div class="body">
       <p class="eyebrow">Buderus RC30 · Heizkreis 1</p>
       ${this._programControls()}${this._refreshButton()}
-      <div class="heading"><h2>${
-      escapeHtml(this._config.title ?? this._t("Wochenprogramm"))
-    }</h2>
+      <div class="heading"><h2>${(this._config.title ??
+        this._t("Wochenprogramm"))}</h2>
         <span class="badge">${
-      this._draft ? this._t("Entwurf") : this._t("Wochenübersicht")
-    }</span></div>${content}${
-      this._dialogDay === null ? this._saveMessages() : ""
-    }</div></ha-card>${
-      this._draft && this._dialogDay !== null
-        ? this._dayDialogMarkup(dialogBlocked)
-        : ""
-    }${confirmation ? this._confirmationMarkup() : ""}`;
+        this._draft ? this._t("Entwurf") : this._t("Wochenübersicht")
+      }</span></div>${content}${
+        this._dialogDay === null ? this._saveMessages() : ""
+      }</div></ha-card>${
+        this._draft && this._dialogDay !== null
+          ? this._dayDialogMarkup(dialogBlocked)
+          : ""
+      }${confirmation ? this._confirmationMarkup() : ""}`,
+    );
     if (this._operationLocked()) {
       for (
         const control
@@ -1036,12 +520,12 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     }
     if (!confirmation && focusedCopyDay !== undefined) {
       this.shadowRoot.querySelector(
-        this._l`[data-copy-day="${Number(focusedCopyDay)}"]`,
+        this._text`[data-copy-day="${Number(focusedCopyDay)}"]`,
       )?.focus({ preventScroll: true });
     }
     if (!confirmation && focusedDay !== undefined) {
       this.shadowRoot.querySelector(
-        this._l`button[data-day="${Number(focusedDay)}"]`,
+        this._text`button[data-day="${Number(focusedDay)}"]`,
       )
         ?.focus({ preventScroll: true });
     }
@@ -1050,7 +534,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       ["day", "time", "mode", "from", "to"].includes(focusedField)
     ) {
       const input = this.shadowRoot.querySelector(
-        this._l`[data-point-field="${focusedField}"]`,
+        this._text`[data-point-field="${focusedField}"]`,
       );
       input?.focus({ preventScroll: true });
       if (input?.tagName === "INPUT" && typeof selectionStart === "number") {
@@ -1067,11 +551,11 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       ? this._l`<label>Programmspeicher <select data-schedule-program ${
         this._operationLocked() ? "disabled" : ""
       }>${
-        ["own 1", "own 2"].map((program) =>
+        joinHtml(["own 1", "own 2"].map((program) =>
           this._l`<option value="${program}" ${
             attrs.schedule_program === program ? "selected" : ""
           }>${program}</option>`
-        ).join("")
+        ))
       }</select></label><p class="hint">Auswahl für diese Einrichtung; aktiviert kein Heizungsprogramm.</p>`
       : attrs.supports_own2 === false
       ? ""
@@ -1081,9 +565,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       }>Programme prüfen</button>`;
     return this._l`<div class="toolbar">${control}</div>${
       this._programNotice
-        ? this._l`<p class="notice" role="status">${
-          escapeHtml(this._programNotice)
-        }</p>`
+        ? this._l`<p class="notice" role="status">${(this._programNotice)}</p>`
         : ""
     }`;
   }
@@ -1139,7 +621,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       this._saveStatus = null;
       this._statusEntity = null;
       this._programNotice = this
-        ._l`${program} zum Anzeigen und Bearbeiten ausgewählt. Das aktive Heizungsprogramm bleibt unverändert.`;
+        ._text`${program} zum Anzeigen und Bearbeiten ausgewählt. Das aktive Heizungsprogramm bleibt unverändert.`;
     } catch {
       this._programNotice = this._t(
         "Programmspeicher nicht gewechselt. Bitte laufende Vorgänge oder eine ausstehende Wiederherstellung prüfen.",
@@ -1174,9 +656,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       busy ? this._t("Wird aktualisiert …") : this._t("Aktualisieren")
     }</button></div>${
       this._refreshNotice
-        ? this._l`<p class="notice" role="status">${
-          escapeHtml(this._refreshNotice)
-        }</p>`
+        ? this._l`<p class="notice" role="status">${(this._refreshNotice)}</p>`
         : ""
     }`;
   }
@@ -1306,27 +786,23 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     return this
       ._l`<button class="action primary" type="button" data-action="save" ${
       reason ? "disabled" : ""
-    } title="${
-      escapeHtml(
-        reason ??
-          this._t("Alle bestätigten Änderungen an die Heizung übertragen"),
-      )
-    }">Save</button>`;
+    } title="${(reason ??
+      this._t(
+        "Alle bestätigten Änderungen an die Heizung übertragen",
+      ))}">Save</button>`;
   }
 
   _saveHint() {
     const reason = this._saveBlockReason();
-    return this._l`<p class="dialog-status" data-save-hint role="status">${
-      escapeHtml(
-        reason ? this._l`Save gesperrt: ${reason}` : this._t(
+    return this
+      ._l`<p class="dialog-status" data-save-hint role="status">${(reason
+        ? this._text`Save gesperrt: ${reason}`
+        : this._t(
           "Bereit zum Speichern. Apply bleibt lokal; Save überträgt den Wochenentwurf.",
-        ),
-      )
-    } · Karte ${CARD_VERSION}</p>${
+        ))} · Karte ${CARD_VERSION}</p>${
       this._admin() && this._statusError
-        ? this._t(
-          '<button class="action" type="button" data-action="refresh-status">Speicherstatus erneut laden</button>',
-        )
+        ? this
+          ._l`<button class="action" type="button" data-action="refresh-status">Speicherstatus erneut laden</button>`
         : ""
     }`;
   }
@@ -1367,7 +843,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     };
     let text = this._saveNotice ?? "";
     if (this._operationLocked()) {
-      text = this._l`Speicherung läuft oder wird geprüft · ${
+      text = this._text`Speicherung läuft oder wird geprüft · ${
         status?.completed ?? 0
       }/${
         status?.total ?? 0
@@ -1386,23 +862,19 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         );
     }
     return this._l`${
-      text
-        ? this._l`<p class="notice" role="status">${escapeHtml(text)}</p>`
-        : ""
+      text ? this._l`<p class="notice" role="status">${text}</p>` : ""
     }
       ${
       status?.can_restore && this._admin() && !this._operationLocked() &&
         !this._confirmRestore
-        ? this._t(
-          '<button class="action" type="button" data-action="restore">Vorherigen Stand wiederherstellen …</button>',
-        )
+        ? this
+          ._l`<button class="action" type="button" data-action="restore">Vorherigen Stand wiederherstellen …</button>`
         : ""
     }
       ${
       this._confirmRestore
-        ? this._t(
-          '<p class="notice" role="alert">Den gesicherten Stand vor dem Speichern an die Heizung zurückschreiben? Die Sicherung bleibt bei einem Fehler erhalten.</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-restore">Ja, wiederherstellen</button><button class="action" type="button" data-action="cancel-restore">Jetzt nicht</button></div>',
-        )
+        ? this
+          ._l`<p class="notice" role="alert">Den gesicherten Stand vor dem Speichern an die Heizung zurückschreiben? Die Sicherung bleibt bei einem Fehler erhalten.</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-restore">Ja, wiederherstellen</button><button class="action" type="button" data-action="cancel-restore">Jetzt nicht</button></div>`
         : ""
     }
       ${
@@ -1831,7 +1303,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
 
   _pointLabel(slot) {
     return slot.occupied
-      ? this._l`${this._t(LABELS[DAYS.indexOf(slot.day)])} ${slot.time} · ${
+      ? this._text`${this._t(LABELS[DAYS.indexOf(slot.day)])} ${slot.time} · ${
         slot.mode === "on" ? this._t("Heizzeit") : this._t("Absenkzeit")
       }`
       : this._t("leer");
@@ -1862,15 +1334,15 @@ export class BuderusRc30ScheduleCard extends ElementBase {
   _draftMessages() {
     return this._l`${
       this._draft && !this._draft.slots.some((slot) => slot.occupied)
-        ? this._t(
-          '<p class="notice">Ein vollständig leeres Programm wird nicht übertragen, da dessen Heizverhalten nicht eindeutig ist. Bitte mindestens einen Schaltpunkt beibehalten.</p>',
-        )
+        ? this
+          ._l`<p class="notice">Ein vollständig leeres Programm wird nicht übertragen, da dessen Heizverhalten nicht eindeutig ist. Bitte mindestens einen Schaltpunkt beibehalten.</p>`
         : ""
     }${
       this._draftError
-        ? this._l`<p class="draft-error" role="alert">${
-          escapeHtml(this._t(this._draftError))
-        }</p>`
+        ? this
+          ._l`<p class="draft-error" role="alert">${(this._t(
+            this._draftError,
+          ))}</p>`
         : ""
     }`;
   }
@@ -1881,9 +1353,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       <p class="hint">Tagesbalken anklicken, um Heizzeiten im Tagesdialog zu bearbeiten. Apply ändert nur den Entwurf.</p>
       ${
       blocked
-        ? this._l`<p class="notice" role="status">${
-          escapeHtml(this._t(blocked))
-        }</p>`
+        ? this._l`<p class="notice" role="status">${(this._t(blocked))}</p>`
         : ""
     }
       ${this._dialogDay === null ? this._draftMessages() : ""}
@@ -1893,13 +1363,13 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         ${
       changes.length
         ? this._l`<ul class="changes">${
-          changes.map(({ before, after }) =>
-            this._l`<li>${escapeHtml(this._pointLabel(before))} → <strong>${
-              escapeHtml(this._pointLabel(after))
-            }</strong></li>`
-          ).join("")
+          joinHtml(changes.map(({ before, after }) =>
+            this
+              ._l`<li>${(this._pointLabel(before))} → <strong>${(this
+                ._pointLabel(after))}</strong></li>`
+          ))
         }</ul>`
-        : this._t('<p class="hint">Noch keine Änderungen.</p>')
+        : this._l`<p class="hint">Noch keine Änderungen.</p>`
     }
       </details>
       <div class="toolbar"><button class="action" type="button" data-action="start">Tag bearbeiten</button>
@@ -1932,7 +1402,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         JSON.stringify(dayHeatingPeriods(this._draft, index))
     );
     let heatingIndex = -1;
-    const rows = intervals.map((interval, intervalIndex) => {
+    const rows = joinHtml(intervals.map((interval, intervalIndex) => {
       if (
         this._pointForm?.dayIndex === day &&
         this._pointForm.periodIndex === null &&
@@ -1970,14 +1440,14 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       } – ${
         formatMinute(interval.end)
       }</span><span class="phase">Absenkzeit · + Zeitraum</span></button>`;
-    }).join("");
+    }));
     return this
       ._l`<dialog class="day-dialog" aria-labelledby="rc30-day-title"><div class="dialog-shell">
       <header class="dialog-header"><h2 id="rc30-day-title">${
       this._t(LABELS[day])
     } · Heizzeiten</h2><button class="action" type="button" data-action="discard" aria-label="Editor schließen">✕</button></header>
       <div class="dialog-body"><div class="day-tabs" aria-label="Wochentag">${
-      DAYS.map((_, index) =>
+      joinHtml(DAYS.map((_, index) =>
         this
           ._l`<button class="action day-tab" type="button" data-action="day" data-index="${index}" aria-pressed="${
           day === index
@@ -1986,32 +1456,28 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         }">${this._t(LABELS[index]).slice(0, 2)}${
           dirtyDays[index] ? " •" : ""
         }</button>`
-      ).join("")
+      ))
     }</div>
-        <p class="hint">Entwurf · ${
-      escapeHtml(this._draft.base.schedule_program)
-    } · ${
+        <p class="hint">Entwurf · ${(this._draft.base.schedule_program)} · ${
       42 - attrs.free_slots
     }/42 Slots belegt. Änderungen werden noch nicht an die Heizung übertragen.</p>
         ${
       blocked
-        ? this._l`<p class="notice" role="status">${
-          escapeHtml(this._t(blocked))
-        }</p>`
+        ? this._l`<p class="notice" role="status">${(this._t(blocked))}</p>`
         : ""
     }
         <div class="dialog-status">Aktuelle Uhrzeit: ${
       formatMinute(clock.minute)
     }</div>
         <div class="scale" style="margin-left:0" aria-hidden="true">${
-      [0, 6, 12, 18, 24].map((hour) =>
+      joinHtml([0, 6, 12, 18, 24].map((hour) =>
         this._l`<span class="tick" style="left:${hour / 24 * 100}%">${
           String(hour).padStart(2, "0")
         }</span>`
-      ).join("")
+      ))
     }</div>
         <div class="dialog-track" aria-label="Tagesvorschau">${
-      periods.map((period, index) =>
+      joinHtml(periods.map((period, index) =>
         this
           ._l`<button type="button" class="segment" data-action="period-edit" data-index="${index}" ${disabled} style="left:${
           period.start / DAY_MINUTES * 100
@@ -2020,7 +1486,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         }%" aria-label="Heizzeit ${formatMinute(period.start)} bis ${
           formatMinute(period.end)
         } bearbeiten"></button>`
-      ).join("")
+      ))
     }<span class="now" style="left:${
       Math.min(clock.minute / DAY_MINUTES * 100, 99.8)
     }%" aria-hidden="true"></span></div>
@@ -2028,9 +1494,8 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         ${this._saveMessages()}
         ${
       !week.days.length
-        ? this._t(
-          '<p class="notice">Noch keine Schaltpunkte vorhanden. Du kannst eine erste Heizzeit als Entwurf anlegen.</p>',
-        )
+        ? this
+          ._l`<p class="notice">Noch keine Schaltpunkte vorhanden. Du kannst eine erste Heizzeit als Entwurf anlegen.</p>`
         : ""
     }
         ${this._copyForm ? this._copyFormMarkup(disabled) : ""}
@@ -2049,13 +1514,13 @@ export class BuderusRc30ScheduleCard extends ElementBase {
     return this._l`<section class="point-form"><h3>${
       this._t(LABELS[source])
     } kopieren</h3><p class="hint">Ersetzt Heiz- und Absenkzeiten der ausgewählten Zieltage. Apply übernimmt die Kopie nur in den Wochenentwurf.</p><div class="day-tabs">${
-      DAYS.map((_, day) =>
+      joinHtml(DAYS.map((_, day) =>
         this._l`<label><input type="checkbox" data-copy-day="${day}" ${
           day === source || disabled ? "disabled" : ""
         } ${targets.includes(day) ? "checked" : ""}>${
           this._t(LABELS[day]).slice(0, 2)
         }</label>`
-      ).join("")
+      ))
     }</div><div class="toolbar"><button class="action" type="button" data-action="copy-workdays" ${disabled}>Mo–Fr</button><button class="action" type="button" data-action="copy-all" ${disabled}>Alle anderen Tage</button><button class="action primary" type="button" data-action="apply-copy" ${
       disabled || !targets.length ? "disabled" : ""
     }>Apply · ${targets.length} Tage</button><button class="action" type="button" data-action="cancel-copy">Cancel</button></div></section>`;
@@ -2080,11 +1545,9 @@ export class BuderusRc30ScheduleCard extends ElementBase {
           point.mode === "off" ? "selected" : ""
         }>Absenkzeit</option></select></label>`
         : ""
-    }<label>Von<input type="text" inputmode="numeric" maxlength="5" data-point-field="from" value="${
-      escapeHtml(point.from)
-    }" required ${disabled}></label><label>Bis<input type="text" inputmode="numeric" maxlength="5" data-point-field="to" value="${
-      escapeHtml(point.to)
-    }" required ${disabled}></label></div><p class="hint">10-Minuten-Schritte · Ende bis 24:00</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button>${
+    }<label>Von<input type="text" inputmode="numeric" maxlength="5" data-point-field="from" value="${(point
+      .from)}" required ${disabled}></label><label>Bis<input type="text" inputmode="numeric" maxlength="5" data-point-field="to" value="${(point
+        .to)}" required ${disabled}></label></div><p class="hint">10-Minuten-Schritte · Ende bis 24:00</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button>${
       point.periodIndex !== null
         ? this
           ._l`<button class="action" type="button" data-action="period-remove" data-index="${point.periodIndex}" ${disabled}>Löschen</button>`
@@ -2097,19 +1560,21 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       ._l`<div class="legend"><span><i class="swatch on"></i>Heizzeit</span>
       <span><i class="swatch"></i>Absenkzeit</span></div>
       <div class="scale" aria-hidden="true">${
-      [0, 6, 12, 18, 24].map((hour) =>
+      joinHtml([0, 6, 12, 18, 24].map((hour) =>
         this._l`<span class="tick" style="left:${hour / 24 * 100}%">${
           String(hour).padStart(2, "0")
         }</span>`
-      ).join("")
+      ))
     }</div>
       ${
-      week.days.map((day, index) => {
+      joinHtml(week.days.map((day, index) => {
         const heating = day.intervals.filter((interval) =>
           interval.mode === "on"
         );
         const ranges = heating.map((interval) =>
-          this._l`${formatMinute(interval.start)}–${formatMinute(interval.end)}`
+          this._text`${formatMinute(interval.start)}–${
+            formatMinute(interval.end)
+          }`
         );
         const readable = ranges.length
           ? ranges.join(" · ")
@@ -2121,19 +1586,19 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         }: ${readable}. Tag bearbeiten.">
             <span class="label">${this._t(LABELS[index]).slice(0, 2)}</span>
             <span class="track" aria-hidden="true">${
-          heating.map((interval) =>
+          joinHtml(heating.map((interval) =>
             this._l`<span class="segment" style="left:${
               interval.start / DAY_MINUTES * 100
             }%;width:${
               (interval.end - interval.start) / DAY_MINUTES * 100
             }%"></span>`
-          ).join("")
+          ))
         }${
-          [6, 12, 18].map((hour) =>
+          joinHtml([6, 12, 18].map((hour) =>
             this._l`<span class="gridline" style="left:${
               hour / 24 * 100
             }%"></span>`
-          ).join("")
+          ))
         }${
           clock?.day === index
             ? this._l`<span class="now" style="left:${
@@ -2143,110 +1608,9 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         }</span>
           </button>
           </div>`;
-      }).join("")
+      }))
     }
       <p class="hint">Tagesbalken antippen zum Bearbeiten. Angezeigt werden die programmierten Heiz- und Absenkzeiten.</p>`;
-  }
-}
-
-class BuderusRc30ScheduleEditor extends ElementBase {
-  _language() {
-    return resolveLanguage(this._config?.language, this._hass?.language);
-  }
-  _t(text) {
-    return translate(text, this._language());
-  }
-  _l(strings, ...values) {
-    return localizedTemplate(this._language(), strings, ...values);
-  }
-
-  constructor() {
-    super();
-    this.attachShadow({ mode: "open" });
-    this.shadowRoot.addEventListener("change", (event) => {
-      const field = event.target.dataset.field;
-      if (!field) return;
-      const config = { ...this._config, [field]: event.target.value };
-      if (!config[field]) delete config[field];
-      this._config = config;
-      this.dispatchEvent(
-        new CustomEvent("config-changed", {
-          detail: { config },
-          bubbles: true,
-          composed: true,
-        }),
-      );
-    });
-  }
-  setConfig(config) {
-    if (
-      config.language !== undefined &&
-      config.language !== "auto" &&
-      !Object.hasOwn(translations, config.language)
-    ) {
-      throw new Error("Unsupported card language");
-    }
-    this._config = { ...config };
-    this._render();
-  }
-  set hass(hass) {
-    this._hass = hass;
-    this._render();
-  }
-  _render() {
-    if (!this._config || !this._hass) return;
-    const candidates = Object.entries(this._hass.states).filter(([id, state]) =>
-      id.startsWith("sensor.") &&
-      ["own 1", "own 2"].includes(state.attributes?.schedule_program)
-    );
-    const signature = JSON.stringify([
-      this._config,
-      this._language(),
-      candidates.map(([id]) => id),
-    ]);
-    if (signature === this._signature) return;
-    this._signature = signature;
-    if (
-      this._config.entity &&
-      !candidates.some(([id]) => id === this._config.entity)
-    ) {
-      candidates.push([this._config.entity, { attributes: {} }]);
-    }
-    this.shadowRoot.innerHTML = this._l`<style>
-      label { display:block; margin:16px 0; font-size:14px; }
-      input,select { display:block; width:100%; box-sizing:border-box; margin-top:8px;
-        padding:12px; border:1px solid var(--divider-color,#aaa); border-radius:6px;
-        background:var(--card-background-color,#fff); color:var(--primary-text-color,#222); font:inherit; }
-      p { font-size:13px; color:var(--secondary-text-color,#666); line-height:1.6; }
-    </style><label>Programmsensor<select data-field="entity">
-      <option value="">Automatisch erkennen (genau ein Sensor)</option>
-      ${
-      candidates.map(([id, state]) =>
-        this._l`<option value="${escapeHtml(id)}" ${
-          this._config.entity === id ? "selected" : ""
-        }>${escapeHtml(state.attributes.friendly_name ?? id)}</option>`
-      ).join("")
-    }
-      </select></label><label>Titel<input data-field="title" type="text"
-        value="${
-      escapeHtml(this._config.title ?? "")
-    }" placeholder="Wochenprogramm"></label>
-      <label>${
-      this._t("Sprache")
-    }<select data-field="language"><option value="auto" ${
-      !this._config.language || this._config.language === "auto"
-        ? "selected"
-        : ""
-    }>${this._t("Automatisch (Home Assistant)")}</option>${
-      Object.keys(translations).map((language) =>
-        this._l`<option value="${language}" ${
-          this._config.language === language ? "selected" : ""
-        }>${
-          new Intl.DisplayNames([language], { type: "language" }).of(language)
-        }</option>`
-      ).join("")
-    }</select></label>
-      <p>Die Karte liest die vorhandenen Sensorattribute. Sie verändert keine Schaltzeiten.</p>`;
   }
 }
 

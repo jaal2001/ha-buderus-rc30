@@ -1077,3 +1077,25 @@ Deno.test("English and explicit German localization leave user titles untouched"
     "Explicit language did not override Home Assistant",
   );
 });
+
+Deno.test("notices and removal confirmation automatically encode untrusted values", () => {
+  const card = monday();
+  card._programNotice = "<img src=x onerror=alert(1)>";
+  card._pointForm = {
+    kind: "delete-period",
+    periodIndex: 0,
+    dayIndex: 0,
+    from: "<svg onload=alert(1)>",
+    to: '"><img src=x>',
+  };
+  card._render();
+  const html = card.shadowRoot.innerHTML;
+  assert(
+    !html.includes("<svg") && !html.includes("<img"),
+    "Markup was injected through a notice or confirmation",
+  );
+  assert(
+    html.includes("&lt;svg") && html.includes("&lt;img"),
+    "Hostile values were not preserved as text",
+  );
+});

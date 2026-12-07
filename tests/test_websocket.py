@@ -203,3 +203,17 @@ async def test_stale_bank_commands_are_rejected_without_reads_or_writes(
     writer.async_save.assert_not_awaited()
     writer.async_restore.assert_not_awaited()
     mock_poll.assert_not_awaited()
+
+
+async def test_suffix_matching_registry_impostor_is_rejected(hass, config_entry, loaded):
+    """The registry entry must have this config entry's exact schedule identifier."""
+    entity, writer = loaded
+    fake = er.async_get(hass).async_get_or_create(
+        "sensor", "buderus_rc30", "impostor_schedule", config_entry=config_entry
+    )
+    result = await invoke(
+        hass, ws_status, {"id": 1, "type": "buderus_rc30/save_status", "entity_id": fake.entity_id}
+    )
+    assert result[1] == "wrong_entity"
+    assert entity != fake.entity_id
+    assert not writer.busy

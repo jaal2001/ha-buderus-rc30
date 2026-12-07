@@ -397,3 +397,28 @@ async def test_own2_missing_endpoint_is_unsupported():
         responses.get(SWITCH[:-1] + "2", status=404)
         async with aiohttp.ClientSession() as session:
             assert not await EmsEspClient(session, HOST, "test-key").async_supports_own2()
+
+
+async def test_conflicting_complete_gateway_snapshot_is_never_published(snapshot):
+    """A full set of readable slots is insufficient if its transitions contradict each other."""
+    slots = list(snapshot.slots)
+    slots[1] = parse_slot(1, "01 mo 09:30 on")
+    with (
+        patch.object(EmsEspClient, "_request", return_value="own 1"),
+        patch.object(EmsEspClient, "_read_slot", side_effect=slots),
+    ):
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(InvalidResponse, match="Conflicting"):
+                await EmsEspClient(session, HOST, "test-key").async_read_schedule()
+
+
+async def test_response_bound_cannot_be_bypassed_by_automatic_decompression():
+    """Reject compressed bodies before decoding rather than expanding them ahead of the limit."""
+    with aioresponses() as responses:
+        responses.get(PROGRAM, body=b"compressed", headers={"Content-Encoding": "gzip"})
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(InvalidResponse, match="Compressed"):
+                await EmsEspClient(session, HOST, "test-key")._request("GET", PROGRAM_PATH)
+        call = responses.requests[("GET", URL(PROGRAM))][0]
+        assert call.kwargs["auto_decompress"] is False
+        assert call.kwargs["headers"]["Accept-Encoding"] == "identity"

@@ -67,6 +67,8 @@ def setup_writer(hass):
     gateway = Gateway()
     coordinator = SimpleNamespace(
         client=gateway,
+        closing=False,
+        refreshing=False,
         async_update_listeners=Mock(),
         async_accept_snapshot=AsyncMock(),
         async_snapshot_error=Mock(),
@@ -306,4 +308,51 @@ async def test_mismatched_bank_snapshot_is_rejected_before_any_write(setup_write
     gateway.schedule_program = "own 2"
     await writer.async_save("wrong-bank", before, target)
     assert writer.record["error"] == "program_changed"
+    assert not gateway.writes
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("day", "mo\nPOST /api/thermostat/hc1/program"),
+        ("time", "07:00\r\nAuthorization: forged"),
+        ("mode", "on; program own 2"),
+        ("mode", "<script>alert(1)</script>"),
+        ("occupied", 1),
+        ("day", ["mo"]),
+        ("time", {"value": "07:00"}),
+        ("slot", "00\n"),
+    ],
+)
+async def test_command_injection_and_type_confusion_never_reach_gateway(setup_writer, field, value):
+    writer, gateway, before, target = setup_writer
+    target[0][field] = value
+    with pytest.raises((ValueError, InvalidResponse)):
+        await writer.async_save("hostile", before, target)
+    assert gateway.reads == 0
+    assert not gateway.writes
+    assert writer.record["state"] == "idle"
+
+
+@pytest.mark.parametrize("operation", ["save", "restore"])
+async def test_direct_writer_cannot_bypass_an_entry_lifecycle_guard(setup_writer, operation):
+    writer, gateway, before, target = setup_writer
+    writer.coordinator.closing = True
+    with pytest.raises(SaveError, match="busy"):
+        if operation == "save":
+            await writer.async_save("closing", before, target)
+        else:
+            await writer.async_restore("closing")
+    assert not gateway.writes and gateway.reads == 0
+
+
+async def test_unexpected_error_is_observable_without_logging_exception_secrets(
+    setup_writer, caplog
+):
+    writer, gateway, before, target = setup_writer
+    gateway.before_write = AsyncMock(side_effect=RuntimeError("SECRET-KEY"))
+    result = await writer.async_save("bug", before, target)
+    assert result["state"] == "recovery_required"
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-KEY" not in caplog.text
     assert not gateway.writes

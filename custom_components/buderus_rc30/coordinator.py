@@ -1,5 +1,6 @@
 """Keep a durable schedule; read the gateway only on explicit requests."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -14,7 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import AuthenticationError, EmsEspClient, EmsEspError, ScheduleSnapshot, decode_slots
 from .const import DOMAIN
-from .writer import SaveError, ScheduleWriter
+from .writer import TERMINAL, SaveError, ScheduleWriter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,6 +76,35 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
         self.refresh_error: str | None = None
         self.cache_error = False
         self.refreshing = False
+        self.closing = False
+        self._active_reads = 0
+        self._read_idle = asyncio.Event()
+        self._read_idle.set()
+
+    @callback
+    def async_check_idle(self) -> None:
+        """Reject new work instead of queueing it behind a context change."""
+        if self.closing or self.writer.busy or self.refreshing:
+            raise SaveError("busy")
+
+    @callback
+    def _begin_read(self) -> None:
+        self._active_reads += 1
+        self.refreshing = True
+        self._read_idle.clear()
+
+    @callback
+    def _end_read(self) -> None:
+        self._active_reads -= 1
+        self.refreshing = self._active_reads > 0
+        if not self.refreshing:
+            self._read_idle.set()
+
+    async def async_prepare_unload(self) -> None:
+        """Drain writes and explicit reads before another client can be created."""
+        self.closing = True
+        await self.writer.async_wait_idle()
+        await self._read_idle.wait()
 
     async def async_initialize_cache(self) -> bool:
         """Restore the original verification time; never turn cached data into a fresh read."""
@@ -137,56 +167,65 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
 
     async def async_refresh_schedule(self) -> None:
         """One explicit refresh; reject overlapping clicks instead of queuing scans."""
-        if self.writer.busy or self.refreshing:
-            raise SaveError("busy")
-        self.refreshing = True
+        self.async_check_idle()
+        self._begin_read()
         self.async_update_listeners()
         try:
             await self.async_refresh()
             if self.refresh_error:
                 raise SaveError("refresh_failed")
         finally:
-            self.refreshing = False
+            self._end_read()
             self.async_update_listeners()
 
     async def _async_update_data(self) -> ScheduleSnapshot:
         """Only setup without a cache or explicit refresh reaches this method."""
+        if self.closing or self.writer.busy:
+            raise UpdateFailed("Schedule access is busy or closing")
+        self._begin_read()
         try:
-            snapshot = await self.client.async_read_schedule(fresh=True)
-        except AuthenticationError:
-            if self.data is None:
-                raise ConfigEntryAuthFailed("API key rejected") from None
-            self.refresh_error = "authentication_failed"
-        except EmsEspError:
-            if self.data is None:
-                raise UpdateFailed("Unable to verify the complete RC30 schedule") from None
-            self.refresh_error = "read_failed"
-        else:
-            await self._async_store_snapshot(snapshot)
-            return snapshot
-        self.schedule_source = "stored"
-        return self.data
+            try:
+                snapshot = await self.client.async_read_schedule(fresh=True)
+            except AuthenticationError:
+                if self.data is None:
+                    raise ConfigEntryAuthFailed("API key rejected") from None
+                self.refresh_error = "authentication_failed"
+            except EmsEspError:
+                if self.data is None:
+                    raise UpdateFailed("Unable to verify the complete RC30 schedule") from None
+                self.refresh_error = "read_failed"
+            else:
+                await self._async_store_snapshot(snapshot)
+                return snapshot
+            self.schedule_source = "stored"
+            return self.data
+        finally:
+            self._end_read()
 
     async def async_detect_programs(self) -> None:
         """Explicit capability check without a bus read or configuration mutation on the heater."""
-        if self.writer.busy or self.refreshing:
-            raise SaveError("busy")
-        self.supports_own2 = await self.client.async_supports_own2()
-        entry = self.config_entry
-        self.hass.config_entries.async_update_entry(
-            entry, options={**entry.options, "supports_own2": self.supports_own2}
-        )
+        self.async_check_idle()
+        self._begin_read()
         self.async_update_listeners()
+        try:
+            supported = await self.client.async_supports_own2()
+            self.supports_own2 = supported
+            entry = self.config_entry
+            self.hass.config_entries.async_update_entry(
+                entry, options={**entry.options, "supports_own2": supported}
+            )
+        finally:
+            self._end_read()
+            self.async_update_listeners()
 
     async def async_select_program(self, program: str) -> None:
         """Reload one explicit bank context; never change the active heating program."""
         if program not in ("own 1", "own 2"):
             raise SaveError("invalid_program")
+        self.async_check_idle()
         if program == self.schedule_program:
             return
-        if self.writer.busy or self.refreshing:
-            raise SaveError("busy")
-        if self.writer.record.get("state") not in ("idle", "succeeded", "rolled_back", "rejected"):
+        if self.writer.record.get("state") not in TERMINAL:
             raise SaveError("recovery_required")
         if program == "own 2" and self.supports_own2 is not True:
             raise SaveError("unsupported_program")
@@ -202,7 +241,12 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
                 raise SaveError("read_failed")
         except Exception:
             self.hass.config_entries.async_update_entry(entry, options=old_options)
-            await self.hass.config_entries.async_reload(entry.entry_id)
+            try:
+                restored = await self.hass.config_entries.async_reload(entry.entry_id)
+            except Exception:
+                restored = False
+            if not restored:
+                _LOGGER.error("RC30 program selection failed; previous entry could not be reloaded")
             raise SaveError("read_failed") from None
         finally:
             self.refreshing = False

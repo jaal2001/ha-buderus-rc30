@@ -10,3 +10,11 @@ REQUEST_TIMEOUT = 5
 SLOT_ATTEMPTS = 6
 SETTLE_DELAY = 0.5
 POLL_TIMEOUT = 180
+
+FRONTEND_FILES = (
+    "buderus-rc30-schedule-card.js",
+    "localization.js",
+    "schedule.js",
+    "rendering.js",
+    "editor.js",
+)

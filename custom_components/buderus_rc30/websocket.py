@@ -27,6 +27,8 @@ def _writer(hass: HomeAssistant, entity_id: str) -> ScheduleWriter:
     entry = hass.config_entries.async_get_entry(entity.config_entry_id)
     if entry is None or entry.domain != DOMAIN or entry.state is not ConfigEntryState.LOADED:
         raise SaveError("not_ready")
+    if entity.unique_id != f"{entry.unique_id}_schedule":
+        raise SaveError("wrong_entity")
     return entry.runtime_data.writer
 
 
@@ -46,7 +48,7 @@ async def _execute(hass, connection, msg, operation: str) -> None:
             and msg.get("schedule_program", "own 1") != writer.schedule_program
         ):
             raise SaveError("program_changed")
-        if operation != "status" and writer.coordinator.refreshing:
+        if operation != "status" and (writer.coordinator.refreshing or writer.coordinator.closing):
             raise SaveError("busy")
         if operation != "status" and msg.get("confirmed") is not True:
             raise SaveError("confirmation_required")

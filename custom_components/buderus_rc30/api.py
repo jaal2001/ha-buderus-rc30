@@ -139,6 +139,15 @@ def decode_slots(raw: Any, *, require_nonempty: bool = False) -> tuple[ScheduleS
             raise ValueError("Invalid slot index or occupancy")
         if not item["occupied"] and any(item[key] is not None for key in ("day", "time", "mode")):
             raise ValueError("Invalid empty slot")
+        if item["occupied"] and (
+            type(item["day"]) is not str
+            or item["day"] not in ("mo", "tu", "we", "th", "fr", "sa", "su")
+            or type(item["time"]) is not str
+            or len(item["time"]) != 5
+            or type(item["mode"]) is not str
+            or item["mode"] not in ("on", "off")
+        ):
+            raise ValueError("Invalid occupied slot")
         slot = ScheduleSlot(index, item["day"], item["time"], item["mode"])
         if slot.occupied != item["occupied"]:
             raise ValueError("Inconsistent occupancy")
@@ -247,10 +256,11 @@ class EmsEspClient:
             async with self._session.request(
                 method,
                 f"{self._host}{path}",
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers={"Authorization": f"Bearer {self._api_key}", "Accept-Encoding": "identity"},
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
                 allow_redirects=False,
+                auto_decompress=False,
             ) as response:
                 if metadata and response.status == 404:
                     return None
@@ -258,6 +268,8 @@ class EmsEspClient:
                     raise AuthenticationError("API key rejected")
                 if not 200 <= response.status < 300:
                     raise CommunicationError("Gateway rejected the request")
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise InvalidResponse("Compressed gateway responses are unsupported")
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(4096):
                     body.extend(chunk)
@@ -267,7 +279,7 @@ class EmsEspClient:
                     return None
                 try:
                     data = json.loads(body)
-                except ValueError, UnicodeError:
+                except ValueError, UnicodeError, RecursionError:
                     raise InvalidResponse("Gateway returned invalid JSON") from None
                 if metadata:
                     return data
@@ -308,6 +320,10 @@ class EmsEspClient:
                 if fresh:
                     await self._read_slot(41)
                 slots = tuple([await self._read_slot(index) for index in range(SLOT_COUNT)])
+                try:
+                    slots = decode_slots([slot.as_dict() for slot in slots])
+                except ValueError, EmsEspError:
+                    raise InvalidResponse("Conflicting or incomplete schedule") from None
                 if await self._request("GET", PROGRAM_PATH) != program:
                     raise InvalidResponse("Active program changed during polling")
                 return ScheduleSnapshot(slots, program, datetime.now(UTC), self.schedule_program)
