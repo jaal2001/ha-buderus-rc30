@@ -114,8 +114,8 @@ const CSS = `
   .day-dialog { width:min(740px,calc(100vw - 32px)); max-height:calc(100dvh - 32px);
     padding:0; border:1px solid var(--divider-color,#dfe5e9); border-radius:22px;
     background:var(--ha-card-background,var(--card-background-color,#fff)); color:var(--primary-text-color,#20262b); }
-  .confirmation-dialog { width:min(440px,calc(100vw - 32px)); padding:22px; border:1px solid var(--divider-color,#dfe5e9); border-radius:18px; background:var(--card-background-color,#fff); color:var(--primary-text-color,#20262b); }
-  .confirmation-dialog::backdrop { background:rgba(0,0,0,.5); }
+  .confirmation-dialog, .save-dialog { width:min(440px,calc(100vw - 32px)); padding:22px; border:1px solid var(--divider-color,#dfe5e9); border-radius:18px; background:var(--card-background-color,#fff); color:var(--primary-text-color,#20262b); }
+  .confirmation-dialog::backdrop, .save-dialog::backdrop { background:rgba(0,0,0,.5); }
   .day-dialog::backdrop { background:rgba(0,0,0,.4); }
   .dialog-shell { display:flex; flex-direction:column; max-height:calc(100dvh - 36px); }
   .dialog-header { padding:20px 24px 12px; display:flex; justify-content:space-between; align-items:center; gap:12px; }
@@ -244,6 +244,15 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       this._applyPoint();
     });
     this.shadowRoot.addEventListener("cancel", (event) => {
+      if (event.target.matches?.("dialog.save-dialog")) {
+        event.preventDefault();
+        if (!this._saveInProgress()) {
+          this._handleAction(
+            this._showSaveResult ? "close-save-result" : "cancel-save",
+          );
+        }
+        return;
+      }
       if (event.target.matches?.("dialog.confirmation-dialog")) {
         event.preventDefault();
         this._handleAction(this._confirmDiscard ? "keep" : "keep-point");
@@ -478,6 +487,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
     const focusedField = this.shadowRoot.activeElement?.dataset.pointField;
     const bodyScroll =
       this.shadowRoot.querySelector?.(".dialog-body")?.scrollTop ?? 0;
+    const saveDialog = this._saveDialogMarkup();
     const confirmation = Boolean(
       this._confirmDiscard || this._confirmPointCancel,
     );
@@ -499,12 +509,13 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
         this._draft && this._dialogDay !== null
           ? this._dayDialogMarkup(dialogBlocked)
           : ""
-      }${confirmation ? this._confirmationMarkup() : ""}`,
+      }${confirmation ? this._confirmationMarkup() : ""}${saveDialog}`,
     );
     if (this._operationLocked()) {
       for (
-        const control
-          of this.shadowRoot.querySelectorAll?.("button, input, select") ?? []
+        const control of this.shadowRoot.querySelectorAll?.(
+          'button:not([data-action="refresh-status"]), input, select',
+        ) ?? []
       ) control.disabled = true;
     }
     const dialog = this.shadowRoot.querySelector?.("dialog.day-dialog");
@@ -522,19 +533,25 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
     if (confirmDialog && !confirmDialog.open && this.isConnected) {
       confirmDialog.showModal();
     }
-    if (!confirmation && focusedCopyDay !== undefined) {
+    const operationDialog = this.shadowRoot.querySelector?.(
+      "dialog.save-dialog",
+    );
+    if (operationDialog && !operationDialog.open && this.isConnected) {
+      operationDialog.showModal();
+    }
+    if (!confirmation && !saveDialog && focusedCopyDay !== undefined) {
       this.shadowRoot.querySelector(
         this._text`[data-copy-day="${Number(focusedCopyDay)}"]`,
       )?.focus({ preventScroll: true });
     }
-    if (!confirmation && focusedDay !== undefined) {
+    if (!confirmation && !saveDialog && focusedDay !== undefined) {
       this.shadowRoot.querySelector(
         this._text`button[data-day="${Number(focusedDay)}"]`,
       )
         ?.focus({ preventScroll: true });
     }
     if (
-      !confirmation && focusedField &&
+      !confirmation && !saveDialog && focusedField &&
       ["day", "time", "mode", "from", "to"].includes(focusedField)
     ) {
       const input = this.shadowRoot.querySelector(
@@ -812,7 +829,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
     }`;
   }
 
-  _saveMessages() {
+  _saveMessageText() {
     const status = this._saveStatus;
     const errors = {
       source_changed: this._t(
@@ -847,12 +864,10 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       ),
     };
     let text = this._saveNotice ?? "";
-    if (this._operationLocked()) {
-      text = this._text`Speicherung läuft oder wird geprüft · ${
-        status?.completed ?? 0
-      }/${
-        status?.total ?? 0
-      } Slots übertragen. Bei Verbindungsabbruch läuft der Vorgang in Home Assistant weiter. Nicht anderweitig bearbeiten.`;
+    if (this._saveInProgress() && !this._uncertain) {
+      text = status?.total
+        ? this._text`${status.completed ?? 0}/${status.total} Slots übertragen.`
+        : "";
     } else if (this._saveNotice) text = this._saveNotice;
     else if (status?.state === "succeeded") {
       text = this._t("Gespeichert und vollständig geprüft.");
@@ -866,6 +881,66 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
           "Der Vorgang konnte nicht abgeschlossen werden. Bitte den aktuellen Stand prüfen.",
         );
     }
+    return text;
+  }
+
+  _saveInProgress() {
+    return Boolean(this._saving || this._uncertain || this._saveStatus?.busy);
+  }
+
+  _saveDialogMarkup() {
+    const running = this._saveInProgress();
+    if (!running && !this._confirmSave && !this._showSaveResult) return "";
+
+    let heading;
+    let message;
+    let actions = "";
+    if (running) {
+      const phase = this._saveStatus?.busy ? this._saveStatus.state : null;
+      heading = this._uncertain
+        ? this._t("Speicherstatus wird geprüft …")
+        : phase === "verifying"
+        ? this._t("Wochenplan wird überprüft …")
+        : phase === "preflight"
+        ? this._t("Aktueller Wochenplan wird gelesen …")
+        : this._t("Speicherung läuft. Bitte warten.");
+      message = this._saveMessageText();
+      if (this._uncertain && this._statusError) {
+        actions = this
+          ._l`<button class="action" type="button" data-action="refresh-status">Speicherstatus erneut laden</button>`;
+      }
+    } else if (this._showSaveResult) {
+      heading = this._t("Speicherergebnis");
+      message = this._saveMessageText() ||
+        this._t(
+          "Der Vorgang konnte nicht abgeschlossen werden. Bitte den aktuellen Stand prüfen.",
+        );
+      actions = this
+        ._l`<button class="action primary" type="button" data-action="close-save-result" autofocus>Schließen</button>`;
+    } else {
+      heading = this._t("Wochenentwurf speichern?");
+      const reason = this._saveBlockReason();
+      const count = draftChanges(this._draft).length;
+      message = reason ||
+        this
+          ._text`${count} geänderte Slots aus dem gesamten Wochenentwurf jetzt an die Heizung übertragen?`;
+      actions = this
+        ._l`<button class="action" type="button" data-action="cancel-save" autofocus>Weiter bearbeiten</button><button class="action primary" type="button" data-action="confirm-save" ${
+        reason ? "disabled" : ""
+      }>Jetzt speichern</button>`;
+    }
+    return this
+      ._l`<dialog class="save-dialog" aria-labelledby="rc30-save-title"><div role="status" aria-live="polite"><h3 id="rc30-save-title">${heading}</h3>${
+      message ? this._l`<p>${message}</p>` : ""
+    }</div>${
+      actions ? this._l`<div class="toolbar">${actions}</div>` : ""
+    }</dialog>`;
+  }
+
+  _saveMessages() {
+    if (this._saveInProgress() || this._showSaveResult) return "";
+    const status = this._saveStatus;
+    const text = this._saveMessageText();
     return this._l`${
       text ? this._l`<p class="notice" role="status">${text}</p>` : ""
     }
@@ -882,13 +957,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
           ._l`<p class="notice" role="alert">Den gesicherten Stand vor dem Speichern an die Heizung zurückschreiben? Die Sicherung bleibt bei einem Fehler erhalten.</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-restore">Ja, wiederherstellen</button><button class="action" type="button" data-action="cancel-restore">Jetzt nicht</button></div>`
         : ""
     }
-      ${
-      this._confirmSave
-        ? this._l`<p class="notice" role="alert">${
-          draftChanges(this._draft).length
-        } geänderte Slots aus dem gesamten Wochenentwurf jetzt an die Heizung übertragen?</p><div class="toolbar"><button class="action primary" type="button" data-action="confirm-save">Jetzt speichern</button><button class="action" type="button" data-action="cancel-save">Weiter bearbeiten</button></div>`
-        : ""
-    }`;
+`;
   }
 
   _acceptSaveStatus(status) {
@@ -988,6 +1057,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
   }
 
   async _sendOperation(payload) {
+    this._showSaveResult = true;
     this._saving = true;
     this._saveNotice = null;
     this._render();
@@ -1028,6 +1098,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       return;
     }
     if (this._operationLocked()) return;
+    if (this._showSaveResult && action !== "close-save-result") return;
     if (action === "apply-copy") {
       try {
         const blocked = draftBlockReason(this._currentEntity(), this._draft);
@@ -1058,6 +1129,11 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
     if (action === "cancel-copy") {
       if (this._copyForm?.targets.length) this._confirmPointCancel = true;
       else this._copyForm = null;
+      this._render();
+      return;
+    }
+    if (action === "close-save-result") {
+      this._showSaveResult = false;
       this._render();
       return;
     }

@@ -505,6 +505,12 @@ Deno.test("partial save failure offers restore but never sends it automatically"
     "Failure must preserve draft and block fresh Save",
   );
   assert(
+    card.shadowRoot.innerHTML.includes('class="save-dialog"') &&
+      card.shadowRoot.innerHTML.includes("Die Übertragung ist fehlgeschlagen"),
+    "Failure must be visible in the save dialog",
+  );
+  card._handleAction("close-save-result");
+  assert(
     card.shadowRoot.innerHTML.includes("Vorherigen Stand wiederherstellen"),
     "Restore offer missing",
   );
@@ -1124,4 +1130,84 @@ Deno.test("program check and refresh share one toolbar in the day footer", () =>
       toolbar.includes('data-action="refresh-schedule"'),
     "Program check and refresh must be siblings in the same toolbar",
   );
+});
+
+Deno.test("footer Save opens confirmation over the editor and shows verification in the same modal", async () => {
+  const { card, calls } = adminCard();
+  applyRange(card, "period-edit", "0", "06:10", "09:00");
+  const shown = [];
+  card.isConnected = true;
+  card._scheduleStatusCheck = () => {};
+  card.shadowRoot.querySelector = (selector) => {
+    if (!["dialog.day-dialog", "dialog.save-dialog"].includes(selector)) {
+      return null;
+    }
+    return {
+      open: false,
+      showModal() {
+        shown.push(selector);
+      },
+    };
+  };
+  card._handleAction("save");
+  assert(
+    shown.at(-1) === "dialog.save-dialog",
+    "Confirmation must open above the editor",
+  );
+  let markup = card.shadowRoot.innerHTML;
+  assert(
+    markup.indexOf('class="save-dialog"') > markup.indexOf("</dialog>"),
+    "Save confirmation must be outside the day editor",
+  );
+  assert(
+    markup.includes('data-action="confirm-save"') && calls.length === 0,
+    "Footer Save must request confirmation first",
+  );
+
+  let finish;
+  card._hass.callWS = (payload) => {
+    calls.push(payload);
+    return new Promise((resolve) => finish = resolve);
+  };
+  const saving = card._sendSave();
+  assert(
+    card.shadowRoot.innerHTML.includes("Speicherung läuft. Bitte warten."),
+    "Initial progress is missing",
+  );
+  card._acceptSaveStatus({
+    state: "verifying",
+    busy: true,
+    request_id: calls[0].request_id,
+    completed: 1,
+    total: 1,
+  });
+  markup = card.shadowRoot.innerHTML.split('<dialog class="save-dialog"')[1];
+  assert(
+    markup.includes("Wochenplan wird überprüft") &&
+      markup.includes("1/1 Slots übertragen"),
+    "Verification must be visible in the modal",
+  );
+  let prevented = false;
+  card.shadowRoot.listeners.get("cancel")({
+    target: { matches: (selector) => selector === "dialog.save-dialog" },
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert(
+    prevented && card._saveInProgress(),
+    "Escape must not dismiss active progress",
+  );
+  finish({ state: "succeeded", busy: false, request_id: calls[0].request_id });
+  await saving;
+  assert(
+    card.shadowRoot.innerHTML.includes("Gespeichert und vollständig geprüft."),
+    "Success must remain visible for acknowledgement",
+  );
+  card._handleAction("close-save-result");
+  assert(
+    !card.shadowRoot.innerHTML.includes('<dialog class="save-dialog"'),
+    "Close must dismiss the result",
+  );
+  assert(calls.length === 1, "The modal must never repeat the write");
 });
