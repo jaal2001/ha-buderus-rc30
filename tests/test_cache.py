@@ -327,3 +327,36 @@ async def test_failed_program_selection_sanitizes_failure_of_both_reloads(
     assert config_entry.options == original
     assert "SECRET" not in caplog.text
     assert "previous entry could not be reloaded" in caplog.text
+
+
+async def test_cancelled_unload_reopens_the_entry_without_cancelling_its_read(
+    hass, config_entry, mock_poll
+):
+    """Cancelling reload while draining must not leave the existing entry permanently closed."""
+    from custom_components.buderus_rc30 import async_unload_entry
+
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    snapshot = coordinator.data
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(**kwargs):
+        started.set()
+        await release.wait()
+        return snapshot
+
+    mock_poll.side_effect = pause
+    read = asyncio.create_task(coordinator.async_refresh_schedule())
+    await started.wait()
+    unload = asyncio.create_task(async_unload_entry(hass, config_entry))
+    await asyncio.sleep(0)
+    assert coordinator.closing
+    unload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await unload
+    assert not coordinator.closing
+    assert coordinator.refreshing and not read.done()
+    release.set()
+    await read
+    assert not coordinator.refreshing

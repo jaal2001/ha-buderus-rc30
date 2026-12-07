@@ -59,9 +59,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: Rc30ConfigEntry) -> bool
 async def async_unload_entry(hass: HomeAssistant, entry: Rc30ConfigEntry) -> bool:
     """Unload platforms; the coordinator then removes its polling listener."""
     coordinator = entry.runtime_data
-    await coordinator.async_prepare_unload()
     unloaded = False
     try:
+        await coordinator.async_prepare_unload()
         unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
         return unloaded
     finally:
