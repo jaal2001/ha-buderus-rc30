@@ -142,7 +142,7 @@ Use **Aktualisieren / Refresh** when a fresh active-program report is needed.
 2. Fully reload the browser. The integration registers its bundled JavaScript
    module using Home Assistant's frontend API and the installed manifest version.
    The URL version changes automatically on upgrades to avoid stale browser caches.
-3. Add **Buderus RC30 Wochenprogramm** in the dashboard card picker, or retain your
+3. Add **Buderus RC30 Schedule** in the dashboard card picker, or retain your
    existing card. Its complete minimal configuration is:
 
    ```yaml

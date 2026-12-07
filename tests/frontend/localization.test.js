@@ -33,3 +33,13 @@ Deno.test("translation matches static phrases without rewriting interpolated val
     "<button>Delete heating period?</button>",
   );
 });
+
+Deno.test("capacity rejection is localized without weakening its 42-point limit", () => {
+  equal(
+    translate(
+      "Das Kopieren würde die Grenze von 42 Schaltpunkten überschreiten. Bitte weniger Zieltage auswählen oder zuerst Zeiträume entfernen.",
+      "en",
+    ),
+    "Copying would exceed 42 switching points. Select fewer target days or remove periods first.",
+  );
+});

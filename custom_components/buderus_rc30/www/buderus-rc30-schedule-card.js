@@ -5,7 +5,7 @@ import {
   translations,
 } from "./localization.js?v=0.7.0";
 
-/** RC30 week view and local drafts. No services, API calls or external dependencies. */
+/** Bundled RC30 week view, local drafts and explicitly confirmed backend commands. */
 
 const DAYS = ["mo", "tu", "we", "th", "fr", "sa", "su"];
 const LABELS = [
@@ -911,7 +911,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
         warnings.push(
           this
             ._l`Angezeigt wird ${program}. Zuletzt gemeldetes aktives Programm: ${
-            escapeHtml(active ?? "unbekannt")
+            escapeHtml(active ?? this._t("unbekannt"))
           }.`,
         );
       }
@@ -1834,7 +1834,7 @@ export class BuderusRc30ScheduleCard extends ElementBase {
       ? this._l`${this._t(LABELS[DAYS.indexOf(slot.day)])} ${slot.time} · ${
         slot.mode === "on" ? this._t("Heizzeit") : this._t("Absenkzeit")
       }`
-      : "leer";
+      : this._t("leer");
   }
 
   _confirmationMarkup() {
@@ -2256,8 +2256,8 @@ if (globalThis.customElements && !customElements.get(TAG)) {
   globalThis.customCards = globalThis.customCards ?? [];
   globalThis.customCards.push({
     type: TAG,
-    name: "Buderus RC30 Wochenprogramm",
+    name: "Buderus RC30 Schedule",
     preview: true,
-    description: "Live-Wochenübersicht und lokale Entwürfe für HC1, own 1.",
+    description: "Weekly schedule with local drafts for HC1 program banks.",
   });
 }

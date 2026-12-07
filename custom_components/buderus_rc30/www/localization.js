@@ -2,6 +2,10 @@
 export const translations = {
   de: {},
   en: {
+    "Das Kopieren würde die Grenze von 42 Schaltpunkten überschreiten. Bitte weniger Zieltage auswählen oder zuerst Zeiträume entfernen.":
+      "Copying would exceed 42 switching points. Select fewer target days or remove periods first.",
+    "leer": "empty",
+    "unbekannt": "unknown",
     "Wochenprogramm": "Weekly schedule",
     "Wochenübersicht": "Week overview",
     "Heizkreis 1": "Heating circuit 1",

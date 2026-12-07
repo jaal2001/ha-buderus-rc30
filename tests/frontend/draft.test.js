@@ -160,3 +160,10 @@ Deno.test("offline, future and malformed sources block editing", () => {
   }
   assert(draftBlockReason(null, null));
 });
+
+Deno.test("identical slots from a different bank cannot replace a draft baseline", () => {
+  const entity = source();
+  const draft = createDraft(entity.attributes, entity.state);
+  entity.attributes.schedule_program = "own 2";
+  assert(draftBlockReason(entity, draft));
+});
