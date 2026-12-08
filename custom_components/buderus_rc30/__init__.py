@@ -11,7 +11,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
-from .api import EmsEspClient
+from .api import EmsEspClient, EmsEspError
 from .const import DOMAIN, FRONTEND_FILES
 from .coordinator import Rc30Coordinator, async_take_validated_schedule
 from .frontend import async_register_card
@@ -51,6 +51,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: Rc30ConfigEntry) -> bool
         await coordinator.async_accept_snapshot(validated)
     elif not await coordinator.async_initialize_cache():
         await coordinator.async_config_entry_first_refresh()
+    if coordinator.needs_program_detection:
+        try:
+            await coordinator.async_detect_programs()
+        except EmsEspError:
+            # An unavailable identity endpoint must not prevent use of the cached own-one plan.
+            pass
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

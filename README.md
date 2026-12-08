@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.8.2
+# Buderus RC30 Schedule — v0.8.3
 
 Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
@@ -125,18 +125,17 @@ translations when contributing a complete new language.
 
 ### Program banks: own 1 / own 2
 
-As an administrator, click **Programme prüfen / Check programs** once. This reads
-only metadata for `/api/thermostat/hc1/switchtime2`, without selecting a slot or
-requesting a schedule from the bus. A second bank is offered only when that
-endpoint identifies an HC1 string command that is both readable and writable.
-An absent `value` does not mean the bank is unsupported. Some RC30 variants expose
-only own 1; the own 2 enum entry alone is not sufficient evidence.
+As an administrator, click **Programme prüfen / Check programs** once. The check
+reads the device identity from `/api/system/info` and, on the **RC35 (product 86)**,
+checks the readable/writable HC1 `switchtime2` endpoint. These are HTTP GETs and
+do not select a bus slot. An old positive result based on endpoint metadata alone
+is checked again on upgrade while own 1 is selected.
 
-The supported EMS-ESP RC30_N/RC35 switchtime2 implementation uses a separate timer
-telegram and the same slot indexes **00–41**. Each bank has an independent 42-slot
-capacity. Selecting **own 1 / own 2** chooses the bank displayed and edited by
-this integration entry, including other cards using its sensor. **It does not
-activate a heating program**: the integration never POSTs to `program`.
+The **RC30 (product 67)** has a single custom heating program, even when EMS-ESP
+advertises `switchtime2`. Other unconfirmed models are not offered a second
+bank. On the RC35 each bank has independent slots **00–41**. Selecting a bank
+changes the integration entry's display/edit context, including other cards
+using its sensor. It does not activate a heating program.
 
 The first selection of an uncached bank performs one full verified read and may
 take up to three minutes. Each bank is cached independently; subsequent selections

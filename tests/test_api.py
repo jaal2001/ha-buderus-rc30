@@ -384,16 +384,24 @@ async def test_own2_has_an_independent_42_slot_endpoint_and_never_activates_prog
 async def test_own2_detection_requires_writable_metadata_but_no_selected_value(metadata, supported):
     """A metadata-only request must never select a slot or issue a bus command."""
     with aioresponses() as responses:
+        responses.get(
+            HOST + "/api/system/info",
+            payload={"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 86}]},
+        )
         responses.get(SWITCH[:-1] + "2", payload=metadata)
         async with aiohttp.ClientSession() as session:
             assert await EmsEspClient(session, HOST, "test-key").async_supports_own2() is supported
-        assert len(responses.requests) == 1
+        assert len(responses.requests) == 2
         assert all(method == "GET" for method, _ in responses.requests)
 
 
 async def test_own2_missing_endpoint_is_unsupported():
     """Original RC30 variants may not expose bank two."""
     with aioresponses() as responses:
+        responses.get(
+            HOST + "/api/system/info",
+            payload={"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 86}]},
+        )
         responses.get(SWITCH[:-1] + "2", status=404)
         async with aiohttp.ClientSession() as session:
             assert not await EmsEspClient(session, HOST, "test-key").async_supports_own2()
@@ -437,3 +445,20 @@ async def test_bank_two_waits_for_first_slot_value_without_reselecting():
             assert not (await client._read_slot(41)).occupied
         assert len(responses.requests[("POST", URL(url))]) == 1
         assert len(responses.requests[("GET", URL(url))]) == 2
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 67}]},
+        {"Devices": [{"type": "Thermostat", "device id": "0x10", "product id": 67}]},
+        {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 158}]},
+    ],
+)
+async def test_unconfirmed_thermostats_do_not_probe_switchtime2(info):
+    """RC30 metadata can advertise a second bank that the hardware cannot serve."""
+    with aioresponses() as responses:
+        responses.get(HOST + "/api/system/info", payload=info)
+        async with aiohttp.ClientSession() as session:
+            assert not await EmsEspClient(session, HOST, "test-key").async_supports_own2()
+        assert set(responses.requests) == {("GET", URL(HOST + "/api/system/info"))}

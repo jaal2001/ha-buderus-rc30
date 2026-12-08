@@ -380,3 +380,26 @@ async def test_failed_bank_read_keeps_current_entry_loaded(hass, config_entry, m
     assert "schedule_program" not in config_entry.options
     assert "own 2: Slot 41 read: HTTP 503" in caplog.text
     mock_poll.assert_awaited_once_with(fresh=True)
+
+
+async def test_upgrade_rechecks_legacy_own2_support_without_reading_schedule(
+    hass, config_entry, mock_poll, monkeypatch
+):
+    """An old metadata-only positive is removed without invalidating the own-one plan."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    hass.config_entries.async_update_entry(config_entry, options={"supports_own2": True})
+    mock_poll.reset_mock()
+    probe = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        "custom_components.buderus_rc30.api.EmsEspClient.async_supports_own2", probe
+    )
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    assert coordinator.supports_own2 is False
+    assert coordinator.schedule_program == "own 1"
+    assert config_entry.options["own2_model_checked"] is True
+    with pytest.raises(SaveError, match="unsupported_program"):
+        await coordinator.async_select_program("own 2")
+    probe.assert_awaited_once()
+    mock_poll.assert_not_awaited()

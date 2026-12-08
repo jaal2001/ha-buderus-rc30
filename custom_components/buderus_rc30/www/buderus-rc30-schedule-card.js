@@ -1,5 +1,5 @@
-import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.2";
-import { translations } from "./localization.js?v=0.8.2";
+import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.3";
+import { translations } from "./localization.js?v=0.8.3";
 import {
   addDraftPeriod,
   buildWeek,
@@ -16,7 +16,7 @@ import {
   LABELS,
   localClock,
   resolveEntity,
-} from "./schedule.js?v=0.8.2";
+} from "./schedule.js?v=0.8.3";
 export {
   addDraftPeriod,
   buildWeek,
@@ -32,13 +32,13 @@ export {
   localClock,
   resolveEntity,
   scheduleFingerprint,
-} from "./schedule.js?v=0.8.2";
+} from "./schedule.js?v=0.8.3";
 import {
   joinHtml,
   LocalizedElement,
   raw,
   setHtml,
-} from "./rendering.js?v=0.8.2";
+} from "./rendering.js?v=0.8.3";
 
 /** Bundled RC30 week view, local drafts and explicitly confirmed backend commands. */
 
@@ -153,7 +153,7 @@ const CSS = `
 `;
 
 const TAG = "buderus-rc30-schedule-card";
-const CARD_VERSION = "0.8.2";
+const CARD_VERSION = "0.8.3";
 
 export class BuderusRc30ScheduleCard extends LocalizedElement {
   constructor() {

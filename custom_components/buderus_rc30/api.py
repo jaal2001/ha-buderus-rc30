@@ -352,8 +352,29 @@ class EmsEspClient:
         # Pace bus commands without adding per-slot REST verification requests.
         await asyncio.sleep(SETTLE_DELAY)
 
+    async def _thermostat_product_id(self) -> int:
+        """Read the identity of the thermostat serving heating circuit one."""
+        info = await self._http_request("GET", "/api/system/info", None, metadata=True)
+        devices = info.get("devices", info.get("Devices")) if isinstance(info, dict) else None
+        if not isinstance(devices, list):
+            raise InvalidResponse("Gateway did not provide a device list")
+        matches = [
+            device.get("productID", device.get("product id"))
+            for device in devices
+            if isinstance(device, dict)
+            and str(device.get("type", "")).lower() == "thermostat"
+            and str(device.get("deviceID", device.get("device id", ""))).lower() in ("0x10", "10")
+        ]
+        if len(matches) != 1 or type(matches[0]) is not int:
+            raise InvalidResponse("Gateway did not identify a unique thermostat at address 0x10")
+        return matches[0]
+
     async def async_supports_own2(self) -> bool:
         """Probe cached metadata only; this does not select or write a bus slot."""
+        # RC30 (67) advertises switchtime2 under the RC35 handler but has one own program.
+        # Only the RC35 (86) has documented support for two independent banks here.
+        if await self._thermostat_product_id() != 86:
+            return False
         data = await self._http_request("GET", SWITCHTIME_PATH[:-1] + "2", None, metadata=True)
         return (
             isinstance(data, dict)

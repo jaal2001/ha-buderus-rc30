@@ -63,7 +63,13 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: EmsEspClient) -> None:
         super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=entry, update_interval=None)
         self.schedule_program = entry.options.get("schedule_program", "own 1")
-        self.supports_own2 = entry.options.get("supports_own2")
+        previous_support = entry.options.get("supports_own2")
+        self.needs_program_detection = (
+            self.schedule_program == "own 1"
+            and previous_support is True
+            and entry.options.get("own2_model_checked") is not True
+        )
+        self.supports_own2 = None if self.needs_program_detection else previous_support
         self.client = client
         self.writer = ScheduleWriter(hass, entry.entry_id, self)
         self.cache = self._bank_cache(self.schedule_program)
@@ -221,7 +227,12 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
             self.supports_own2 = supported
             entry = self.config_entry
             self.hass.config_entries.async_update_entry(
-                entry, options={**entry.options, "supports_own2": supported}
+                entry,
+                options={
+                    **entry.options,
+                    "supports_own2": supported,
+                    "own2_model_checked": True,
+                },
             )
         finally:
             self._end_read()
