@@ -1,5 +1,5 @@
-import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.1";
-import { translations } from "./localization.js?v=0.8.1";
+import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.2";
+import { translations } from "./localization.js?v=0.8.2";
 import {
   addDraftPeriod,
   buildWeek,
@@ -16,7 +16,7 @@ import {
   LABELS,
   localClock,
   resolveEntity,
-} from "./schedule.js?v=0.8.1";
+} from "./schedule.js?v=0.8.2";
 export {
   addDraftPeriod,
   buildWeek,
@@ -32,13 +32,13 @@ export {
   localClock,
   resolveEntity,
   scheduleFingerprint,
-} from "./schedule.js?v=0.8.1";
+} from "./schedule.js?v=0.8.2";
 import {
   joinHtml,
   LocalizedElement,
   raw,
   setHtml,
-} from "./rendering.js?v=0.8.1";
+} from "./rendering.js?v=0.8.2";
 
 /** Bundled RC30 week view, local drafts and explicitly confirmed backend commands. */
 
@@ -153,7 +153,7 @@ const CSS = `
 `;
 
 const TAG = "buderus-rc30-schedule-card";
-const CARD_VERSION = "0.8.1";
+const CARD_VERSION = "0.8.2";
 
 export class BuderusRc30ScheduleCard extends LocalizedElement {
   constructor() {
@@ -660,10 +660,13 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       this._statusEntity = null;
       this._programNotice = this
         ._text`${program} zum Anzeigen und Bearbeiten ausgewählt. Das aktive Heizungsprogramm bleibt unverändert.`;
-    } catch {
-      this._programNotice = this._t(
-        "Programmspeicher nicht gewechselt. Bitte laufende Vorgänge oder eine ausstehende Wiederherstellung prüfen.",
-      );
+    } catch (error) {
+      this._programNotice = error?.code === "bank_read_failed"
+        ? this
+          ._text`${program} konnte nicht vollständig gelesen werden. Der bisherige Wochenplan bleibt angezeigt. Details stehen im Home-Assistant-Protokoll.`
+        : this._t(
+          "Programmspeicher nicht gewechselt. Bitte laufende Vorgänge oder eine ausstehende Wiederherstellung prüfen.",
+        );
     } finally {
       this._selecting = false;
       this._render();

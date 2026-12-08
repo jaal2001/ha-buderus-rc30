@@ -320,6 +320,7 @@ async def test_failed_program_selection_sanitizes_failure_of_both_reloads(
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     coordinator = config_entry.runtime_data
     coordinator.supports_own2 = True
+    mock_poll.return_value = replace(coordinator.data, schedule_program="own 2")
     original = dict(config_entry.options)
     with patch.object(hass.config_entries, "async_reload", side_effect=RuntimeError("SECRET")):
         with pytest.raises(SaveError, match="read_failed"):
@@ -360,3 +361,22 @@ async def test_cancelled_unload_reopens_the_entry_without_cancelling_its_read(
     release.set()
     await read
     assert not coordinator.refreshing
+
+
+async def test_failed_bank_read_keeps_current_entry_loaded(hass, config_entry, mock_poll, caplog):
+    """A missing bank-two readback does not unload or reconfigure the bank-one sensors."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    coordinator.supports_own2 = True
+    mock_poll.reset_mock()
+    mock_poll.side_effect = CommunicationError("Slot 41 read: HTTP 503")
+    with pytest.raises(SaveError, match="bank_read_failed"):
+        await coordinator.async_select_program("own 2")
+    assert config_entry.runtime_data is coordinator
+    assert config_entry.state.name == "LOADED"
+    assert coordinator.schedule_program == "own 1"
+    assert not coordinator.refreshing
+    assert "schedule_program" not in config_entry.options
+    assert "own 2: Slot 41 read: HTTP 503" in caplog.text
+    mock_poll.assert_awaited_once_with(fresh=True)

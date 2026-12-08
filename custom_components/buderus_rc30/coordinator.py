@@ -8,8 +8,10 @@ from hmac import compare_digest
 from time import monotonic
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_API_KEY, CONF_HOST
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -64,14 +66,7 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
         self.supports_own2 = entry.options.get("supports_own2")
         self.client = client
         self.writer = ScheduleWriter(hass, entry.entry_id, self)
-        self.cache = Store(
-            hass,
-            1,
-            f"{DOMAIN}_schedule_{entry.entry_id}"
-            + ("_own2" if self.schedule_program == "own 2" else ""),
-            private=True,
-            atomic_writes=True,
-        )
+        self.cache = self._bank_cache(self.schedule_program)
         self.schedule_source = "stored"
         self.refresh_error: str | None = None
         self.cache_error = False
@@ -106,13 +101,30 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
         await self.writer.async_wait_idle()
         await self._read_idle.wait()
 
+    def _bank_cache(self, program: str) -> Store:
+        return Store(
+            self.hass,
+            1,
+            f"{DOMAIN}_schedule_{self.config_entry.entry_id}"
+            + ("_own2" if program == "own 2" else ""),
+            private=True,
+            atomic_writes=True,
+        )
+
     async def async_initialize_cache(self) -> bool:
         """Restore the original verification time; never turn cached data into a fresh read."""
+        snapshot = await self._read_cache(self.cache, self.schedule_program)
+        if snapshot is None:
+            return False
+        self.async_set_updated_data(snapshot)
+        return True
+
+    async def _read_cache(self, cache: Store, bank: str) -> ScheduleSnapshot | None:
         try:
-            saved = await self.cache.async_load()
+            saved = await cache.async_load()
             if saved is None:
-                return False
-            if saved.get("schedule_program", "own 1") != self.schedule_program:
+                return None
+            if saved.get("schedule_program", "own 1") != bank:
                 raise ValueError
             slots = decode_slots(saved["slots"])
             program = saved["active_program"]
@@ -125,13 +137,10 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
                 or stamp > datetime.now(UTC) + timedelta(minutes=5)
             ):
                 raise ValueError
-            self.async_set_updated_data(
-                ScheduleSnapshot(slots, program, stamp, self.schedule_program)
-            )
-            return True
+            return ScheduleSnapshot(slots, program, stamp, bank)
         except Exception:
             _LOGGER.warning("Stored RC30 schedule could not be loaded; a complete read is required")
-            return False
+            return None
 
     async def _async_store_snapshot(self, snapshot: ScheduleSnapshot) -> None:
         if snapshot.schedule_program != self.schedule_program:
@@ -230,6 +239,27 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
         if program == "own 2" and self.supports_own2 is not True:
             raise SaveError("unsupported_program")
         entry = self.config_entry
+        host, key = entry.data[CONF_HOST], entry.data[CONF_API_KEY]
+        self._begin_read()
+        self.async_update_listeners()
+        try:
+            client = EmsEspClient(
+                async_get_clientsession(self.hass), host, key, schedule_program=program
+            )
+            if await self._read_cache(self._bank_cache(program), program) is None:
+                snapshot = await client.async_read_schedule(fresh=True)
+                if snapshot.schedule_program != program:
+                    raise EmsEspError("Read returned a different schedule bank")
+                async_remember_validated_schedule(self.hass, host, key, snapshot)
+        except EmsEspError as err:
+            _LOGGER.warning("Could not verify RC30 schedule bank %s: %s", program, err)
+            raise SaveError("bank_read_failed") from None
+        finally:
+            self._end_read()
+            self.async_update_listeners()
+        if self.closing:
+            raise SaveError("busy")
+
         old_options = dict(entry.options)
         self.refreshing = True
         self.async_update_listeners()
@@ -240,6 +270,7 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
             if not await self.hass.config_entries.async_reload(entry.entry_id):
                 raise SaveError("read_failed")
         except Exception:
+            async_take_validated_schedule(self.hass, host, key)
             self.hass.config_entries.async_update_entry(entry, options=old_options)
             try:
                 restored = await self.hass.config_entries.async_reload(entry.entry_id)

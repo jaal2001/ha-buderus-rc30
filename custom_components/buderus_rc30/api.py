@@ -40,6 +40,10 @@ class InvalidResponse(EmsEspError):
     """Represent invalid data or an unverified schedule."""
 
 
+class MissingSlotValue(InvalidResponse):
+    """The selected slot has not yet been published by the gateway."""
+
+
 class SlotMismatch(InvalidResponse):
     """Represent a cached response for a different slot."""
 
@@ -267,7 +271,9 @@ class EmsEspClient:
                 if response.status in (401, 403):
                     raise AuthenticationError("API key rejected")
                 if not 200 <= response.status < 300:
-                    raise CommunicationError("Gateway rejected the request")
+                    raise CommunicationError(
+                        f"Gateway rejected the request (HTTP {response.status})"
+                    )
                 if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                     raise InvalidResponse("Compressed gateway responses are unsupported")
                 body = bytearray()
@@ -285,6 +291,8 @@ class EmsEspClient:
                     return data
                 if isinstance(data, dict):
                     data = data.get("value")
+                if path == self.switchtime_path and (data is None or data == ""):
+                    raise MissingSlotValue("Gateway has not published a slot value")
                 if not isinstance(data, str) or not data:
                     raise InvalidResponse("Gateway response has no text value")
                 return data
@@ -293,15 +301,22 @@ class EmsEspClient:
 
     async def _read_slot(self, index: int) -> ScheduleSlot:
         """Select a slot once and wait for a response with the matching ID."""
-        await self._request("POST", self.switchtime_path, index)
+        try:
+            await self._request("POST", self.switchtime_path, index)
+        except EmsEspError as err:
+            raise type(err)(f"Slot {index:02d} selector: {err}") from None
         for attempt in range(SLOT_ATTEMPTS):
             await asyncio.sleep(SETTLE_DELAY)
-            raw = await self._request("GET", self.switchtime_path)
             try:
+                raw = await self._request("GET", self.switchtime_path)
                 return parse_slot(index, raw)
-            except SlotMismatch:
+            except (MissingSlotValue, SlotMismatch) as err:
                 if attempt == SLOT_ATTEMPTS - 1:
-                    raise InvalidResponse("Slot verification timed out") from None
+                    raise InvalidResponse(
+                        f"Slot {index:02d} verification timed out: {err}"
+                    ) from None
+            except EmsEspError as err:
+                raise type(err)(f"Slot {index:02d} read: {err}") from None
         raise InvalidResponse("Slot verification failed")
 
     async def async_read_schedule(self, *, fresh: bool = False) -> ScheduleSnapshot:

@@ -422,3 +422,18 @@ async def test_response_bound_cannot_be_bypassed_by_automatic_decompression():
         call = responses.requests[("GET", URL(PROGRAM))][0]
         assert call.kwargs["auto_decompress"] is False
         assert call.kwargs["headers"]["Accept-Encoding"] == "identity"
+
+
+async def test_bank_two_waits_for_first_slot_value_without_reselecting():
+    """Metadata without a value is transient; a real matching read is still required."""
+    path = SWITCHTIME_PATH[:-1] + "2"
+    url = HOST + path
+    with aioresponses() as responses, patch("custom_components.buderus_rc30.api.SETTLE_DELAY", 0):
+        responses.post(url, status=204)
+        responses.get(url, payload={"name": "switchtime2", "readable": True})
+        responses.get(url, payload={"value": "41 not_set"})
+        async with aiohttp.ClientSession() as session:
+            client = EmsEspClient(session, HOST, "test-key", schedule_program="own 2")
+            assert not (await client._read_slot(41)).occupied
+        assert len(responses.requests[("POST", URL(url))]) == 1
+        assert len(responses.requests[("GET", URL(url))]) == 2

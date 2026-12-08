@@ -2,6 +2,8 @@
 export const translations = {
   de: {},
   en: {
+    "konnte nicht vollständig gelesen werden. Der bisherige Wochenplan bleibt angezeigt. Details stehen im Home-Assistant-Protokoll.":
+      "could not be read completely. The previous schedule remains visible. See the Home Assistant logs for details.",
     "Wochenentwurf speichern?": "Save weekly draft?",
     "Wochenplan wird überprüft …": "Verifying schedule …",
     "Aktueller Wochenplan wird gelesen …": "Reading current schedule …",
