@@ -381,19 +381,90 @@ async def test_own2_has_an_independent_42_slot_endpoint_and_never_activates_prog
         ),
     ],
 )
-async def test_own2_detection_requires_writable_metadata_but_no_selected_value(metadata, supported):
+@pytest.mark.parametrize("product_id", [76, 86])
+async def test_own2_detection_requires_writable_metadata_but_no_selected_value(
+    metadata, supported, product_id
+):
     """A metadata-only request must never select a slot or issue a bus command."""
     with aioresponses() as responses:
+        responses.get(
+            HOST + "/api/system/info",
+            payload={
+                "devices": [{"type": "thermostat", "deviceID": "0x10", "productID": product_id}]
+            },
+        )
         responses.get(SWITCH[:-1] + "2", payload=metadata)
         async with aiohttp.ClientSession() as session:
             assert await EmsEspClient(session, HOST, "test-key").async_supports_own2() is supported
-        assert len(responses.requests) == 1
+        assert len(responses.requests) == 2
         assert all(method == "GET" for method, _ in responses.requests)
 
 
 async def test_own2_missing_endpoint_is_unsupported():
     """Original RC30 variants may not expose bank two."""
     with aioresponses() as responses:
+        responses.get(
+            HOST + "/api/system/info",
+            payload={"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 86}]},
+        )
         responses.get(SWITCH[:-1] + "2", status=404)
         async with aiohttp.ClientSession() as session:
             assert not await EmsEspClient(session, HOST, "test-key").async_supports_own2()
+
+
+async def test_conflicting_complete_gateway_snapshot_is_never_published(snapshot):
+    """A full set of readable slots is insufficient if its transitions contradict each other."""
+    slots = list(snapshot.slots)
+    slots[1] = parse_slot(1, "01 mo 09:30 on")
+    with (
+        patch.object(EmsEspClient, "_request", return_value="own 1"),
+        patch.object(EmsEspClient, "_read_slot", side_effect=slots),
+    ):
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(InvalidResponse, match="Conflicting"):
+                await EmsEspClient(session, HOST, "test-key").async_read_schedule()
+
+
+async def test_response_bound_cannot_be_bypassed_by_automatic_decompression():
+    """Reject compressed bodies before decoding rather than expanding them ahead of the limit."""
+    with aioresponses() as responses:
+        responses.get(PROGRAM, body=b"compressed", headers={"Content-Encoding": "gzip"})
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(InvalidResponse, match="Compressed"):
+                await EmsEspClient(session, HOST, "test-key")._request("GET", PROGRAM_PATH)
+        call = responses.requests[("GET", URL(PROGRAM))][0]
+        assert call.kwargs["auto_decompress"] is False
+        assert call.kwargs["headers"]["Accept-Encoding"] == "identity"
+
+
+async def test_bank_two_waits_for_first_slot_value_without_reselecting():
+    """Metadata without a value is transient; a real matching read is still required."""
+    path = SWITCHTIME_PATH[:-1] + "2"
+    url = HOST + path
+    with aioresponses() as responses, patch("custom_components.buderus_rc30.api.SETTLE_DELAY", 0):
+        responses.post(url, status=204)
+        responses.get(url, payload={"name": "switchtime2", "readable": True})
+        responses.get(url, payload={"value": "41 not_set"})
+        async with aiohttp.ClientSession() as session:
+            client = EmsEspClient(session, HOST, "test-key", schedule_program="own 2")
+            assert not (await client._read_slot(41)).occupied
+        assert len(responses.requests[("POST", URL(url))]) == 1
+        assert len(responses.requests[("GET", URL(url))]) == 2
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 67}]},
+        {"Devices": [{"type": "Thermostat", "device id": "0x10", "product id": 67}]},
+        {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 78}]},
+        {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 158}]},
+    ],
+)
+async def test_unconfirmed_thermostats_do_not_probe_switchtime2(info):
+    """RC30 metadata can advertise a second bank that the hardware cannot serve."""
+    with aioresponses() as responses:
+        responses.get(HOST + "/api/system/info", payload=info)
+        async with aiohttp.ClientSession() as session:
+            assert not await EmsEspClient(session, HOST, "test-key").async_supports_own2()
+        assert set(responses.requests) == {("GET", URL(HOST + "/api/system/info"))}

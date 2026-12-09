@@ -146,3 +146,34 @@ async def test_real_reauth_reuses_new_snapshot_instead_of_old_disk_cache(
     mock_poll.assert_awaited_once_with(fresh=True)
     assert config_entry.runtime_data.data is replacement
     assert (await config_entry.runtime_data.cache.async_load())["active_program"] == "own 2"
+
+
+async def test_own2_reauth_validates_the_selected_bank_and_reuses_that_snapshot(
+    hass, config_entry, mock_poll, snapshot
+):
+    """Key replacement must not read own one and then discard its validation handoff."""
+    from dataclasses import replace
+
+    from custom_components.buderus_rc30.api import EmsEspClient
+
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(config_entry, options={"schedule_program": "own 2"})
+    selected = replace(snapshot, schedule_program="own 2")
+    mock_poll.return_value = selected
+    banks = []
+
+    async def read(client, *, fresh=False):
+        banks.append(client.schedule_program)
+        return selected
+
+    await config_entry.start_reauth_flow(hass)
+    await hass.async_block_till_done()
+    flow = hass.config_entries.flow.async_progress()[0]
+    with patch.object(EmsEspClient, "async_read_schedule", new=read):
+        result = await hass.config_entries.flow.async_configure(
+            flow["flow_id"], {CONF_API_KEY: "replacement-test-key"}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reauth_successful"
+    assert banks == ["own 2"]
+    assert config_entry.runtime_data.data == selected

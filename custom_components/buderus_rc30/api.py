@@ -40,6 +40,10 @@ class InvalidResponse(EmsEspError):
     """Represent invalid data or an unverified schedule."""
 
 
+class MissingSlotValue(InvalidResponse):
+    """The selected slot has not yet been published by the gateway."""
+
+
 class SlotMismatch(InvalidResponse):
     """Represent a cached response for a different slot."""
 
@@ -139,6 +143,15 @@ def decode_slots(raw: Any, *, require_nonempty: bool = False) -> tuple[ScheduleS
             raise ValueError("Invalid slot index or occupancy")
         if not item["occupied"] and any(item[key] is not None for key in ("day", "time", "mode")):
             raise ValueError("Invalid empty slot")
+        if item["occupied"] and (
+            type(item["day"]) is not str
+            or item["day"] not in ("mo", "tu", "we", "th", "fr", "sa", "su")
+            or type(item["time"]) is not str
+            or len(item["time"]) != 5
+            or type(item["mode"]) is not str
+            or item["mode"] not in ("on", "off")
+        ):
+            raise ValueError("Invalid occupied slot")
         slot = ScheduleSlot(index, item["day"], item["time"], item["mode"])
         if slot.occupied != item["occupied"]:
             raise ValueError("Inconsistent occupancy")
@@ -247,17 +260,22 @@ class EmsEspClient:
             async with self._session.request(
                 method,
                 f"{self._host}{path}",
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers={"Authorization": f"Bearer {self._api_key}", "Accept-Encoding": "identity"},
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
                 allow_redirects=False,
+                auto_decompress=False,
             ) as response:
                 if metadata and response.status == 404:
                     return None
                 if response.status in (401, 403):
                     raise AuthenticationError("API key rejected")
                 if not 200 <= response.status < 300:
-                    raise CommunicationError("Gateway rejected the request")
+                    raise CommunicationError(
+                        f"Gateway rejected the request (HTTP {response.status})"
+                    )
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise InvalidResponse("Compressed gateway responses are unsupported")
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(4096):
                     body.extend(chunk)
@@ -267,12 +285,14 @@ class EmsEspClient:
                     return None
                 try:
                     data = json.loads(body)
-                except ValueError, UnicodeError:
+                except ValueError, UnicodeError, RecursionError:
                     raise InvalidResponse("Gateway returned invalid JSON") from None
                 if metadata:
                     return data
                 if isinstance(data, dict):
                     data = data.get("value")
+                if path == self.switchtime_path and (data is None or data == ""):
+                    raise MissingSlotValue("Gateway has not published a slot value")
                 if not isinstance(data, str) or not data:
                     raise InvalidResponse("Gateway response has no text value")
                 return data
@@ -281,15 +301,22 @@ class EmsEspClient:
 
     async def _read_slot(self, index: int) -> ScheduleSlot:
         """Select a slot once and wait for a response with the matching ID."""
-        await self._request("POST", self.switchtime_path, index)
+        try:
+            await self._request("POST", self.switchtime_path, index)
+        except EmsEspError as err:
+            raise type(err)(f"Slot {index:02d} selector: {err}") from None
         for attempt in range(SLOT_ATTEMPTS):
             await asyncio.sleep(SETTLE_DELAY)
-            raw = await self._request("GET", self.switchtime_path)
             try:
+                raw = await self._request("GET", self.switchtime_path)
                 return parse_slot(index, raw)
-            except SlotMismatch:
+            except (MissingSlotValue, SlotMismatch) as err:
                 if attempt == SLOT_ATTEMPTS - 1:
-                    raise InvalidResponse("Slot verification timed out") from None
+                    raise InvalidResponse(
+                        f"Slot {index:02d} verification timed out: {err}"
+                    ) from None
+            except EmsEspError as err:
+                raise type(err)(f"Slot {index:02d} read: {err}") from None
         raise InvalidResponse("Slot verification failed")
 
     async def async_read_schedule(self, *, fresh: bool = False) -> ScheduleSnapshot:
@@ -308,6 +335,10 @@ class EmsEspClient:
                 if fresh:
                     await self._read_slot(41)
                 slots = tuple([await self._read_slot(index) for index in range(SLOT_COUNT)])
+                try:
+                    slots = decode_slots([slot.as_dict() for slot in slots])
+                except ValueError, EmsEspError:
+                    raise InvalidResponse("Conflicting or incomplete schedule") from None
                 if await self._request("GET", PROGRAM_PATH) != program:
                     raise InvalidResponse("Active program changed during polling")
                 return ScheduleSnapshot(slots, program, datetime.now(UTC), self.schedule_program)
@@ -321,8 +352,29 @@ class EmsEspClient:
         # Pace bus commands without adding per-slot REST verification requests.
         await asyncio.sleep(SETTLE_DELAY)
 
+    async def _thermostat_product_id(self) -> int:
+        """Read the identity of the thermostat serving heating circuit one."""
+        info = await self._http_request("GET", "/api/system/info", None, metadata=True)
+        devices = info.get("devices", info.get("Devices")) if isinstance(info, dict) else None
+        if not isinstance(devices, list):
+            raise InvalidResponse("Gateway did not provide a device list")
+        matches = [
+            device.get("productID", device.get("product id"))
+            for device in devices
+            if isinstance(device, dict)
+            and str(device.get("type", "")).lower() == "thermostat"
+            and str(device.get("deviceID", device.get("device id", ""))).lower() in ("0x10", "10")
+        ]
+        if len(matches) != 1 or type(matches[0]) is not int:
+            raise InvalidResponse("Gateway did not identify a unique thermostat at address 0x10")
+        return matches[0]
+
     async def async_supports_own2(self) -> bool:
         """Probe cached metadata only; this does not select or write a bus slot."""
+        # EMS-ESP #3573 confirms two banks for the ES73 and RC35.
+        # Keep the model check for older firmware that over-advertises switchtime2.
+        if await self._thermostat_product_id() not in (76, 86):
+            return False
         data = await self._http_request("GET", SWITCHTIME_PATH[:-1] + "2", None, metadata=True)
         return (
             isinstance(data, dict)

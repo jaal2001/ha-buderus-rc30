@@ -11,8 +11,8 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
-from .api import EmsEspClient
-from .const import CARD_PATH, DOMAIN
+from .api import EmsEspClient, EmsEspError
+from .const import DOMAIN, FRONTEND_FILES
 from .coordinator import Rc30Coordinator, async_take_validated_schedule
 from .frontend import async_register_card
 from .websocket import async_register_commands
@@ -26,16 +26,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Serve and register the bundled card, once per integration setup."""
     await hass.http.async_register_static_paths(
         [
-            StaticPathConfig(
-                CARD_PATH,
-                str(Path(__file__).parent / "www" / "buderus-rc30-schedule-card.js"),
-                False,
-            ),
-            StaticPathConfig(
-                "/buderus_rc30/localization.js",
-                str(Path(__file__).parent / "www" / "localization.js"),
-                False,
-            ),
+            StaticPathConfig(f"/{DOMAIN}/{name}", str(Path(__file__).parent / "www" / name), False)
+            for name in FRONTEND_FILES
         ]
     )
     async_register_commands(hass)
@@ -59,6 +51,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: Rc30ConfigEntry) -> bool
         await coordinator.async_accept_snapshot(validated)
     elif not await coordinator.async_initialize_cache():
         await coordinator.async_config_entry_first_refresh()
+    if coordinator.needs_program_detection:
+        try:
+            await coordinator.async_detect_programs()
+        except EmsEspError:
+            # An unavailable identity endpoint must not prevent use of the cached own-one plan.
+            pass
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
@@ -66,5 +64,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: Rc30ConfigEntry) -> bool
 
 async def async_unload_entry(hass: HomeAssistant, entry: Rc30ConfigEntry) -> bool:
     """Unload platforms; the coordinator then removes its polling listener."""
-    await entry.runtime_data.writer.async_wait_idle()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    coordinator = entry.runtime_data
+    unloaded = False
+    try:
+        await coordinator.async_prepare_unload()
+        unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        return unloaded
+    finally:
+        if not unloaded:
+            coordinator.closing = False

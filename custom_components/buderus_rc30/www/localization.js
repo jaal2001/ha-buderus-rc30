@@ -2,6 +2,15 @@
 export const translations = {
   de: {},
   en: {
+    "konnte nicht vollständig gelesen werden. Der bisherige Wochenplan bleibt angezeigt. Details stehen im Home-Assistant-Protokoll.":
+      "could not be read completely. The previous schedule remains visible. See the Home Assistant logs for details.",
+    "Wochenentwurf speichern?": "Save weekly draft?",
+    "Wochenplan wird überprüft …": "Verifying schedule …",
+    "Aktueller Wochenplan wird gelesen …": "Reading current schedule …",
+    "Speicherstatus wird geprüft …": "Checking save status …",
+    "Speicherergebnis": "Save result",
+    "Slots übertragen.": "slots transferred.",
+    "Schließen": "Close",
     "Das Kopieren würde die Grenze von 42 Schaltpunkten überschreiten. Bitte weniger Zieltage auswählen oder zuerst Zeiträume entfernen.":
       "Copying would exceed 42 switching points. Select fewer target days or remove periods first.",
     "leer": "empty",

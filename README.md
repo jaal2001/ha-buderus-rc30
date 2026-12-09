@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.7.0
+# Buderus RC30 Schedule — v0.8.4
 
 Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
@@ -50,6 +50,18 @@ field masks the key but does not encrypt Home Assistant backups. Protect those
 backups. No credentials, local hostnames or real schedule fixtures belong in Git.
 Use HTTP only on a trusted local network, or HTTPS with a trusted certificate.
 TLS verification is enabled; redirects are rejected.
+
+**HTTP sends the API key unencrypted on every request.** An attacker who can
+observe or intercept that network traffic can reuse the key with its EMS-ESP
+permissions, including writes. A trusted VLAN reduces exposure but does not
+provide encryption. Use an `https://` origin with a trusted certificate when
+available, including a properly secured local reverse proxy if the gateway cannot
+serve TLS. The proxy-to-gateway leg remains HTTP unless separately secured. TLS
+support already exists; certificate checking is never disabled by this integration.
+HTTP remains supported for local EMS-ESP installations.
+
+Version 0.8.0's findings, fixes, external-review assessment and remaining limits
+are recorded in [the security and quality review](docs/review-0.8.0.md).
 
 ## Sensors
 
@@ -113,18 +125,18 @@ translations when contributing a complete new language.
 
 ### Program banks: own 1 / own 2
 
-As an administrator, click **Programme prüfen / Check programs** once. This reads
-only metadata for `/api/thermostat/hc1/switchtime2`, without selecting a slot or
-requesting a schedule from the bus. A second bank is offered only when that
-endpoint identifies an HC1 string command that is both readable and writable.
-An absent `value` does not mean the bank is unsupported. Some RC30 variants expose
-only own 1; the own 2 enum entry alone is not sufficient evidence.
+As an administrator, click **Programme prüfen / Check programs** once. The check
+reads the device identity from `/api/system/info` and, on the **ES73 (product 76)** or **RC35 (product 86)**,
+checks the readable/writable HC1 `switchtime2` endpoint. These are HTTP GETs and
+do not select a bus slot. An older result is checked again on upgrade while own 1 is selected.
 
-The supported EMS-ESP RC30_N/RC35 switchtime2 implementation uses a separate timer
-telegram and the same slot indexes **00–41**. Each bank has an independent 42-slot
-capacity. Selecting **own 1 / own 2** chooses the bank displayed and edited by
-this integration entry, including other cards using its sensor. **It does not
-activate a heating program**: the integration never POSTs to `program`.
+The **RC30 (product 67)** has a single custom heating program, even when EMS-ESP
+advertises `switchtime2`. EMS-ESP dev.30 removed this entry for the RC30 and
+removed the `own 2` choice for the Moduline 400 (product 78). The integration
+also keeps both models on their single custom bank when using older firmware.
+On supported two-bank models each bank has independent slots **00–41**. Selecting a bank
+changes the integration entry's display/edit context, including other cards
+using its sensor. It does not activate a heating program.
 
 The first selection of an uncached bank performs one full verified read and may
 take up to three minutes. Each bank is cached independently; subsequent selections
@@ -297,7 +309,8 @@ The frontend locks editing during an operation. A browser disconnect does not
 cancel the Home Assistant background transaction; reconnecting queries local
 status instead of repeating writes. An interrupted Home Assistant operation is
 recognized from its persistent journal after restart and requires a decision.
-Unloading the integration waits for an active operation to finish. Keep the
+Unloading the integration blocks new operations and waits for active writes,
+manual reads and metadata checks to finish. Keep the
 integration installed and connected until recovery is resolved.
 
 A journal with invalid contents blocks writes rather than silently discarding

@@ -241,3 +241,186 @@ async def test_pending_recovery_prevents_bank_selection(hass, config_entry, mock
         await coordinator.async_select_program("own 2")
     assert coordinator.schedule_program == "own 1"
     assert "schedule_program" not in config_entry.options
+
+
+async def test_reload_drains_an_inflight_read_and_rejects_old_writer(hass, config_entry, mock_poll):
+    """A new client cannot exist while the previous client's slot selection is running."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    old = config_entry.runtime_data
+    started, release = asyncio.Event(), asyncio.Event()
+    snapshot = old.data
+
+    async def pause(**kwargs):
+        started.set()
+        await release.wait()
+        return snapshot
+
+    mock_poll.reset_mock()
+    mock_poll.side_effect = pause
+    read = asyncio.create_task(old.async_refresh_schedule())
+    await started.wait()
+    reload = asyncio.create_task(hass.config_entries.async_reload(config_entry.entry_id))
+    for _ in range(50):
+        if old.closing:
+            break
+        await asyncio.sleep(0)
+    try:
+        assert old.closing
+        assert not reload.done()
+        with pytest.raises(SaveError, match="busy"):
+            await old.writer.async_save("stale", [], [])
+        with pytest.raises(SaveError, match="busy"):
+            await old.async_detect_programs()
+    finally:
+        release.set()
+        await read
+        assert await reload
+    assert config_entry.runtime_data is not old
+    mock_poll.assert_awaited_once_with(fresh=True)
+
+
+async def test_capability_probe_is_single_flight_and_drained_on_unload(
+    hass, config_entry, mock_poll
+):
+    """Even a metadata-only request must not outlive its entry or race selection."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        started.set()
+        await release.wait()
+        return True
+
+    coordinator.client.async_supports_own2 = AsyncMock(side_effect=pause)
+    probe = asyncio.create_task(coordinator.async_detect_programs())
+    await started.wait()
+    with pytest.raises(SaveError, match="busy"):
+        await coordinator.async_detect_programs()
+    with pytest.raises(SaveError, match="busy"):
+        await coordinator.async_select_program("own 2")
+    unload = asyncio.create_task(hass.config_entries.async_unload(config_entry.entry_id))
+    await asyncio.sleep(0)
+    assert not unload.done()
+    release.set()
+    await probe
+    assert await unload
+    coordinator.client.async_supports_own2.assert_awaited_once()
+
+
+async def test_failed_program_selection_sanitizes_failure_of_both_reloads(
+    hass, config_entry, mock_poll, caplog
+):
+    """A failed rollback reload must neither mask the stable code nor leak upstream text."""
+    from unittest.mock import patch
+
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    coordinator.supports_own2 = True
+    mock_poll.return_value = replace(coordinator.data, schedule_program="own 2")
+    original = dict(config_entry.options)
+    with patch.object(hass.config_entries, "async_reload", side_effect=RuntimeError("SECRET")):
+        with pytest.raises(SaveError, match="read_failed"):
+            await coordinator.async_select_program("own 2")
+    assert config_entry.options == original
+    assert "SECRET" not in caplog.text
+    assert "previous entry could not be reloaded" in caplog.text
+
+
+async def test_cancelled_unload_reopens_the_entry_without_cancelling_its_read(
+    hass, config_entry, mock_poll
+):
+    """Cancelling reload while draining must not leave the existing entry permanently closed."""
+    from custom_components.buderus_rc30 import async_unload_entry
+
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    snapshot = coordinator.data
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(**kwargs):
+        started.set()
+        await release.wait()
+        return snapshot
+
+    mock_poll.side_effect = pause
+    read = asyncio.create_task(coordinator.async_refresh_schedule())
+    await started.wait()
+    unload = asyncio.create_task(async_unload_entry(hass, config_entry))
+    await asyncio.sleep(0)
+    assert coordinator.closing
+    unload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await unload
+    assert not coordinator.closing
+    assert coordinator.refreshing and not read.done()
+    release.set()
+    await read
+    assert not coordinator.refreshing
+
+
+async def test_failed_bank_read_keeps_current_entry_loaded(hass, config_entry, mock_poll, caplog):
+    """A missing bank-two readback does not unload or reconfigure the bank-one sensors."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    coordinator.supports_own2 = True
+    mock_poll.reset_mock()
+    mock_poll.side_effect = CommunicationError("Slot 41 read: HTTP 503")
+    with pytest.raises(SaveError, match="bank_read_failed"):
+        await coordinator.async_select_program("own 2")
+    assert config_entry.runtime_data is coordinator
+    assert config_entry.state.name == "LOADED"
+    assert coordinator.schedule_program == "own 1"
+    assert not coordinator.refreshing
+    assert "schedule_program" not in config_entry.options
+    assert "own 2: Slot 41 read: HTTP 503" in caplog.text
+    mock_poll.assert_awaited_once_with(fresh=True)
+
+
+async def test_upgrade_rechecks_legacy_own2_support_without_reading_schedule(
+    hass, config_entry, mock_poll, monkeypatch
+):
+    """An old metadata-only positive is removed without invalidating the own-one plan."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    hass.config_entries.async_update_entry(config_entry, options={"supports_own2": True})
+    mock_poll.reset_mock()
+    probe = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        "custom_components.buderus_rc30.api.EmsEspClient.async_supports_own2", probe
+    )
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    assert coordinator.supports_own2 is False
+    assert coordinator.schedule_program == "own 1"
+    assert config_entry.options["own2_detection_version"] == 2
+    with pytest.raises(SaveError, match="unsupported_program"):
+        await coordinator.async_select_program("own 2")
+    probe.assert_awaited_once()
+    mock_poll.assert_not_awaited()
+
+
+async def test_upgrade_rechecks_previously_excluded_es73(
+    hass, config_entry, mock_poll, monkeypatch
+):
+    """The wider allowlist must also replace an old negative detection."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    hass.config_entries.async_update_entry(
+        config_entry, options={"supports_own2": False, "own2_model_checked": True}
+    )
+    mock_poll.reset_mock()
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        "custom_components.buderus_rc30.api.EmsEspClient.async_supports_own2", probe
+    )
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    assert config_entry.runtime_data.supports_own2 is True
+    assert config_entry.options["own2_detection_version"] == 2
+    probe.assert_awaited_once()
+    mock_poll.assert_not_awaited()

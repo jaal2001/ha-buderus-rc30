@@ -505,6 +505,12 @@ Deno.test("partial save failure offers restore but never sends it automatically"
     "Failure must preserve draft and block fresh Save",
   );
   assert(
+    card.shadowRoot.innerHTML.includes('class="save-dialog"') &&
+      card.shadowRoot.innerHTML.includes("Die Übertragung ist fehlgeschlagen"),
+    "Failure must be visible in the save dialog",
+  );
+  card._handleAction("close-save-result");
+  assert(
     card.shadowRoot.innerHTML.includes("Vorherigen Stand wiederherstellen"),
     "Restore offer missing",
   );
@@ -790,7 +796,7 @@ Deno.test("a new card cannot claim polling is off while the old backend is still
   );
 });
 
-Deno.test("each heating period has a separate visible delete button before opening its editor", () => {
+Deno.test("each heating period has visible sibling Edit and Delete buttons", () => {
   const card = monday();
   let html = card.shadowRoot.innerHTML;
   assert(
@@ -804,6 +810,12 @@ Deno.test("each heating period has a separate visible delete button before openi
     "Delete needs visible text and an accessible period label",
   );
   assert(
+    html.includes(
+      'aria-label="Heizzeit 06:00 bis 09:00 bearbeiten">Bearbeiten</button>',
+    ),
+    "Edit needs visible text and an accessible period label",
+  );
+  assert(
     html.includes('</button><button class="action period-delete"'),
     "Delete must be a sibling of the edit button, never nested inside it",
   );
@@ -812,6 +824,12 @@ Deno.test("each heating period has a separate visible delete button before openi
   assert(
     (html.match(/class="action period-delete"/g) ?? []).length === 2,
     "Every heating period needs its own delete button",
+  );
+  assert(
+    html.includes(
+      'class="action period-edit" type="button" data-action="period-edit" data-index="1"',
+    ),
+    "New period edit button must target its own index",
   );
   assert(
     html.includes('data-action="period-remove" data-index="1"'),
@@ -1076,4 +1094,120 @@ Deno.test("English and explicit German localization leave user titles untouched"
     card.shadowRoot.innerHTML.includes("Montag"),
     "Explicit language did not override Home Assistant",
   );
+});
+
+Deno.test("notices and removal confirmation automatically encode untrusted values", () => {
+  const card = monday();
+  card._programNotice = "<img src=x onerror=alert(1)>";
+  card._pointForm = {
+    kind: "delete-period",
+    periodIndex: 0,
+    dayIndex: 0,
+    from: "<svg onload=alert(1)>",
+    to: '"><img src=x>',
+  };
+  card._render();
+  const html = card.shadowRoot.innerHTML;
+  assert(
+    !html.includes("<svg") && !html.includes("<img"),
+    "Markup was injected through a notice or confirmation",
+  );
+  assert(
+    html.includes("&lt;svg") && html.includes("&lt;img"),
+    "Hostile values were not preserved as text",
+  );
+});
+
+Deno.test("program check and refresh share one toolbar in the day footer", () => {
+  const { card } = adminCard();
+  card._render();
+  const footer =
+    card.shadowRoot.innerHTML.split('<footer class="dialog-footer">')[1];
+  const toolbar =
+    footer.split('<div class="toolbar schedule-tools">')[1].split("</div>")[0];
+  assert(
+    toolbar.includes('data-action="detect-programs"') &&
+      toolbar.includes('data-action="refresh-schedule"'),
+    "Program check and refresh must be siblings in the same toolbar",
+  );
+});
+
+Deno.test("footer Save opens confirmation over the editor and shows verification in the same modal", async () => {
+  const { card, calls } = adminCard();
+  applyRange(card, "period-edit", "0", "06:10", "09:00");
+  const shown = [];
+  card.isConnected = true;
+  card._scheduleStatusCheck = () => {};
+  card.shadowRoot.querySelector = (selector) => {
+    if (!["dialog.day-dialog", "dialog.save-dialog"].includes(selector)) {
+      return null;
+    }
+    return {
+      open: false,
+      showModal() {
+        shown.push(selector);
+      },
+    };
+  };
+  card._handleAction("save");
+  assert(
+    shown.at(-1) === "dialog.save-dialog",
+    "Confirmation must open above the editor",
+  );
+  let markup = card.shadowRoot.innerHTML;
+  assert(
+    markup.indexOf('class="save-dialog"') > markup.indexOf("</dialog>"),
+    "Save confirmation must be outside the day editor",
+  );
+  assert(
+    markup.includes('data-action="confirm-save"') && calls.length === 0,
+    "Footer Save must request confirmation first",
+  );
+
+  let finish;
+  card._hass.callWS = (payload) => {
+    calls.push(payload);
+    return new Promise((resolve) => finish = resolve);
+  };
+  const saving = card._sendSave();
+  assert(
+    card.shadowRoot.innerHTML.includes("Speicherung läuft. Bitte warten."),
+    "Initial progress is missing",
+  );
+  card._acceptSaveStatus({
+    state: "verifying",
+    busy: true,
+    request_id: calls[0].request_id,
+    completed: 1,
+    total: 1,
+  });
+  markup = card.shadowRoot.innerHTML.split('<dialog class="save-dialog"')[1];
+  assert(
+    markup.includes("Wochenplan wird überprüft") &&
+      markup.includes("1/1 Slots übertragen"),
+    "Verification must be visible in the modal",
+  );
+  let prevented = false;
+  card.shadowRoot.listeners.get("cancel")({
+    target: { matches: (selector) => selector === "dialog.save-dialog" },
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert(
+    prevented && card._saveInProgress(),
+    "Escape must not dismiss active progress",
+  );
+  finish({ state: "succeeded", busy: false, request_id: calls[0].request_id });
+  await saving;
+  assert(
+    card.shadowRoot.innerHTML.includes("Gespeichert und vollständig geprüft."),
+    "Success must remain visible for acknowledgement",
+  );
+  card._handleAction("close-save-result");
+  assert(
+    !card.shadowRoot.innerHTML.includes('<dialog class="save-dialog"'),
+    "Close must dismiss the result",
+  );
+  assert(calls.length === 1, "The modal must never repeat the write");
 });

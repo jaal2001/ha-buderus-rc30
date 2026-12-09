@@ -11,7 +11,7 @@ from homeassistant.loader import async_get_integration
 from homeassistant.setup import async_setup_component
 
 from custom_components.buderus_rc30 import async_setup
-from custom_components.buderus_rc30.const import CARD_PATH
+from custom_components.buderus_rc30.const import CARD_PATH, FRONTEND_FILES
 from custom_components.buderus_rc30.frontend import async_register_card
 
 VERSION = "test-version"
@@ -30,7 +30,10 @@ async def test_static_card_registration(hass, frontend_setup):
     with patch.object(hass.http, "async_register_static_paths", new_callable=AsyncMock) as paths:
         assert await async_setup(hass, {})
     configs = paths.call_args.args[0]
-    assert len(configs) == 2
+    assert len(configs) == len(FRONTEND_FILES)
+    assert {item.url_path for item in configs} == {
+        f"/buderus_rc30/{name}" for name in FRONTEND_FILES
+    }
     assert configs[1].url_path == "/buderus_rc30/localization.js"
     assert configs[1].cache_headers is False
     assert configs[0].url_path == CARD_PATH
@@ -105,3 +108,18 @@ async def test_yaml_resources_load_card_without_editing_configuration(hass):
     assert hass.data[LOVELACE_DATA].resource_mode == "yaml"
     assert resources.async_items() == before
     assert MODULE_URL in hass.data[DATA_EXTRA_MODULE_URL].urls
+
+
+def test_all_frontend_modules_share_the_release_cache_version():
+    """A refactor must not leave new modules missing or pinned to an old browser cache."""
+    import json
+    import re
+
+    root = Path(__file__).parents[1] / "custom_components" / "buderus_rc30"
+    version = json.loads((root / "manifest.json").read_text())["version"]
+    for name in FRONTEND_FILES:
+        source = (root / "www" / name).read_text()
+        for imported, cached_version in re.findall(r'from "\./([^"?]+)\?v=([^"?]+)"', source):
+            assert imported in FRONTEND_FILES
+            assert cached_version == version
+    assert f'const CARD_VERSION = "{version}"' in (root / "www" / FRONTEND_FILES[0]).read_text()

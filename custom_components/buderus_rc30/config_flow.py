@@ -2,7 +2,7 @@
 
 from typing import Any
 
-import voluptuous as vol
+import probatio
 from homeassistant import config_entries
 from homeassistant.const import CONF_API_KEY, CONF_HOST
 from homeassistant.helpers import selector
@@ -48,10 +48,10 @@ class Rc30ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(CONF_HOST): str,
-                    vol.Required(CONF_API_KEY): selector.TextSelector(
+                    probatio.Required(CONF_HOST): str,
+                    probatio.Required(CONF_API_KEY): selector.TextSelector(
                         selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
                     ),
                 }
@@ -73,6 +73,7 @@ class Rc30ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     async_get_clientsession(self.hass),
                     entry.data[CONF_HOST],
                     user_input[CONF_API_KEY],
+                    schedule_program=entry.options.get("schedule_program", "own 1"),
                 )
                 snapshot = await client.async_read_schedule(fresh=True)
             except ValueError:
@@ -92,9 +93,9 @@ class Rc30ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(CONF_API_KEY): selector.TextSelector(
+                    probatio.Required(CONF_API_KEY): selector.TextSelector(
                         selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
                     )
                 }
