@@ -3,7 +3,7 @@ import {
   localizedTemplate,
   resolveLanguage,
   translate,
-} from "./localization.js?v=0.8.4";
+} from "./localization.js?v=0.8.5";
 
 class SafeHtml {
   #value;
