@@ -2,6 +2,22 @@
 export const translations = {
   de: {},
   en: {
+    "RC30-Werkprogramme": "RC30 factory programs",
+    "Kein Heizprogrammsensor ausgewählt.":
+      "Select an EMS-ESP program entity to follow it.",
+    "Gemeldetes Programm · ": "Reported program · ",
+    "Eigenprogramm (own 1) ausgewählt.": "Custom program (own 1) selected.",
+    "Neues Eigenprogramm anlegen (new).": "Create a custom program (new).",
+    "Kein bekanntes Werkprogramm gemeldet.":
+      "No recognized factory program reported.",
+    "Anzeige": "View",
+    "Gemeldetem Programm folgen": "Follow reported program",
+    "Vorschau der Tagbetriebszeiten": "Daytime schedule preview",
+    "Tagbetriebszeiten": "Daytime schedule",
+    "Wähle ein Werkprogramm für die Vorschau.":
+      "Choose a factory program to preview.",
+    "Werkseinstellungen laut RC30-Handbuch":
+      "Factory settings from the RC30 manual",
     "konnte nicht vollständig gelesen werden. Der bisherige Wochenplan bleibt angezeigt. Details stehen im Home-Assistant-Protokoll.":
       "could not be read completely. The previous schedule remains visible. See the Home Assistant logs for details.",
     "Wochenentwurf speichern?": "Save weekly draft?",
