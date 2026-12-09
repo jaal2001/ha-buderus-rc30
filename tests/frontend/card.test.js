@@ -72,13 +72,22 @@ function applyRange(card, action, index, from, to) {
   card._applyPoint();
 }
 
-Deno.test("horizontal overview retains seven day rows and the current-time marker", () => {
+Deno.test("one weekly time marker overlays all seven day rows", () => {
   const html = render();
   assert(
     (html.match(/class="day-button"/g) ?? []).length === 7,
     "Seven day rows required",
   );
-  assert(html.includes('class="now"'), "Time marker missing");
+  const week =
+    html.split('<div class="week-days">')[1].split('<p class="hint">')[0];
+  assert(
+    (week.match(/class="now"/g) ?? []).length === 1 &&
+      week.indexOf('class="week-clock"') > week.lastIndexOf('data-day="6"') &&
+      week.includes(
+        '<div class="week-clock" aria-hidden="true"><span class="now"',
+      ),
+    "The weekly time marker must overlay the full group, outside individual days",
+  );
   assert(html.includes("06:00–09:00"), "Accessible exact times missing");
   assert(
     !html.includes('class="point-list"'),
@@ -110,6 +119,12 @@ Deno.test("range form replaces the clicked row and Apply updates both draft boun
   const card = monday();
   const source = JSON.stringify(card._hass.states);
   card._handleAction("period-edit", "0");
+  assert(
+    (card.shadowRoot.innerHTML.match(
+      /inputmode="text".*?data-point-field="(?:from|to)"/g,
+    ) ?? []).length === 2,
+    "Both time fields need a keyboard that can enter a colon",
+  );
   assert(
     card._pointForm.from === "06:00" && card._pointForm.to === "09:00",
     "Wrong range selected",

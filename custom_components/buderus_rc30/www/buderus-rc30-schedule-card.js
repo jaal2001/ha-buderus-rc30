@@ -1,5 +1,5 @@
-import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.4";
-import { translations } from "./localization.js?v=0.8.4";
+import { BuderusRc30ScheduleEditor } from "./editor.js?v=0.8.5";
+import { translations } from "./localization.js?v=0.8.5";
 import {
   addDraftPeriod,
   buildWeek,
@@ -16,7 +16,7 @@ import {
   LABELS,
   localClock,
   resolveEntity,
-} from "./schedule.js?v=0.8.4";
+} from "./schedule.js?v=0.8.5";
 export {
   addDraftPeriod,
   buildWeek,
@@ -32,13 +32,13 @@ export {
   localClock,
   resolveEntity,
   scheduleFingerprint,
-} from "./schedule.js?v=0.8.4";
+} from "./schedule.js?v=0.8.5";
 import {
   joinHtml,
   LocalizedElement,
   raw,
   setHtml,
-} from "./rendering.js?v=0.8.4";
+} from "./rendering.js?v=0.8.5";
 
 /** Bundled RC30 week view, local drafts and explicitly confirmed backend commands. */
 
@@ -69,6 +69,8 @@ const CSS = `
     color:var(--secondary-text-color,#64717a); }
   .tick { position:absolute; transform:translateX(-50%); }
   .tick:first-child { transform:none; } .tick:last-child { transform:translateX(-100%); }
+  .week-days { position:relative; isolation:isolate; }
+  .week-clock { position:absolute; inset:9px 0 9px 45px; z-index:1; pointer-events:none; }
   .day { margin:0; }
   .day-button { display:flex; align-items:center; width:100%; gap:12px; padding:9px 0;
     background:none; border:0; color:inherit; font:inherit; text-align:left; cursor:pointer; }
@@ -126,7 +128,8 @@ const CSS = `
   .day-tab[aria-pressed="true"] { background:var(--primary-color,#1673ad); color:var(--text-primary-color,#fff); }
   .dialog-track { position:relative; height:32px; border-radius:7px; background:var(--rc30-track); overflow:hidden; margin:10px 0 20px; }
   .dialog-track .segment { border:0; cursor:pointer; padding:0; }
-  .dialog-track .now { pointer-events:none; }
+  .now { pointer-events:none; }
+  .week-clock .now { width:3px; }
   .period-row { display:flex; align-items:center; justify-content:space-between; gap:12px;
     width:100%; padding:15px 12px; border:0; border-bottom:1px solid var(--divider-color,#dfe5e9);
     background:transparent; color:inherit; font:inherit; font-size:14px; cursor:pointer; text-align:left; }
@@ -148,12 +151,18 @@ const CSS = `
   .schedule-tools { align-items:center; }
   .dialog-status { margin:10px 0; font-size:12px; color:var(--secondary-text-color,#64717a); }
   .day-dialog .point-form { margin:0; border-radius:8px; }
+  @media (max-width:480px) {
+    .weekday-tabs { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); }
+    .day-tab { min-width:0; }
+    .dialog-header,.dialog-body,.dialog-footer { padding-inline:16px; }
+    .period-form .fields input { font-size:16px; }
+  }
   @media (max-width:380px) { .body { padding:18px 14px; } h2 { font-size:21px; }
     .meta { font-size:11px; } .footer { flex-direction:column; gap:5px; } }
 `;
 
 const TAG = "buderus-rc30-schedule-card";
-const CARD_VERSION = "0.8.4";
+const CARD_VERSION = "0.8.5";
 
 export class BuderusRc30ScheduleCard extends LocalizedElement {
   constructor() {
@@ -1524,7 +1533,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
       <header class="dialog-header"><h2 id="rc30-day-title">${
       this._t(LABELS[day])
     } · Heizzeiten</h2><button class="action" type="button" data-action="discard" aria-label="Editor schließen">✕</button></header>
-      <div class="dialog-body"><div class="day-tabs" aria-label="Wochentag">${
+      <div class="dialog-body"><div class="day-tabs weekday-tabs" aria-label="Wochentag">${
       joinHtml(DAYS.map((_, index) =>
         this
           ._l`<button class="action day-tab" type="button" data-action="day" data-index="${index}" aria-pressed="${
@@ -1623,8 +1632,8 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
           point.mode === "off" ? "selected" : ""
         }>Absenkzeit</option></select></label>`
         : ""
-    }<label>Von<input type="text" inputmode="numeric" maxlength="5" data-point-field="from" value="${(point
-      .from)}" required ${disabled}></label><label>Bis<input type="text" inputmode="numeric" maxlength="5" data-point-field="to" value="${(point
+    }<label>Von<input type="text" inputmode="text" maxlength="5" spellcheck="false" data-point-field="from" value="${(point
+      .from)}" required ${disabled}></label><label>Bis<input type="text" inputmode="text" maxlength="5" spellcheck="false" data-point-field="to" value="${(point
         .to)}" required ${disabled}></label></div><p class="hint">10-Minuten-Schritte · Ende bis 24:00</p><div class="toolbar"><button class="action primary" type="submit" ${disabled}>Apply</button><button class="action" type="button" data-action="cancel-point">Cancel</button>${
       point.periodIndex !== null
         ? this
@@ -1644,7 +1653,7 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
         }</span>`
       ))
     }</div>
-      ${
+      <div class="week-days">${
       joinHtml(week.days.map((day, index) => {
         const heating = day.intervals.filter((interval) =>
           interval.mode === "on"
@@ -1677,17 +1686,18 @@ export class BuderusRc30ScheduleCard extends LocalizedElement {
               hour / 24 * 100
             }%"></span>`
           ))
-        }${
-          clock?.day === index
-            ? this._l`<span class="now" style="left:${
-              Math.min(clock.minute / DAY_MINUTES * 100, 99.8)
-            }%"></span>`
-            : ""
         }</span>
           </button>
           </div>`;
       }))
-    }
+    }${
+      clock
+        ? this
+          ._l`<div class="week-clock" aria-hidden="true"><span class="now" style="left:${
+          Math.min(clock.minute / DAY_MINUTES * 100, 99.8)
+        }%"></span></div>`
+        : ""
+    }</div>
       <p class="hint">Tagesbalken antippen zum Bearbeiten. Angezeigt werden die programmierten Heiz- und Absenkzeiten.</p>`;
   }
 }

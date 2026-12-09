@@ -1,5 +1,5 @@
-import { joinHtml, LocalizedElement, setHtml } from "./rendering.js?v=0.8.4";
-import { translations } from "./localization.js?v=0.8.4";
+import { joinHtml, LocalizedElement, setHtml } from "./rendering.js?v=0.8.5";
+import { translations } from "./localization.js?v=0.8.5";
 
 export class BuderusRc30ScheduleEditor extends LocalizedElement {
   constructor() {
