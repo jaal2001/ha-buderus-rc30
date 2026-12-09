@@ -371,9 +371,9 @@ class EmsEspClient:
 
     async def async_supports_own2(self) -> bool:
         """Probe cached metadata only; this does not select or write a bus slot."""
-        # RC30 (67) advertises switchtime2 under the RC35 handler but has one own program.
-        # Only the RC35 (86) has documented support for two independent banks here.
-        if await self._thermostat_product_id() != 86:
+        # EMS-ESP #3573 confirms two banks for the ES73 and RC35.
+        # Keep the model check for older firmware that over-advertises switchtime2.
+        if await self._thermostat_product_id() not in (76, 86):
             return False
         data = await self._http_request("GET", SWITCHTIME_PATH[:-1] + "2", None, metadata=True)
         return (

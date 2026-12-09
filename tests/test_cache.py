@@ -398,8 +398,29 @@ async def test_upgrade_rechecks_legacy_own2_support_without_reading_schedule(
     coordinator = config_entry.runtime_data
     assert coordinator.supports_own2 is False
     assert coordinator.schedule_program == "own 1"
-    assert config_entry.options["own2_model_checked"] is True
+    assert config_entry.options["own2_detection_version"] == 2
     with pytest.raises(SaveError, match="unsupported_program"):
         await coordinator.async_select_program("own 2")
+    probe.assert_awaited_once()
+    mock_poll.assert_not_awaited()
+
+
+async def test_upgrade_rechecks_previously_excluded_es73(
+    hass, config_entry, mock_poll, monkeypatch
+):
+    """The wider allowlist must also replace an old negative detection."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    hass.config_entries.async_update_entry(
+        config_entry, options={"supports_own2": False, "own2_model_checked": True}
+    )
+    mock_poll.reset_mock()
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        "custom_components.buderus_rc30.api.EmsEspClient.async_supports_own2", probe
+    )
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    assert config_entry.runtime_data.supports_own2 is True
+    assert config_entry.options["own2_detection_version"] == 2
     probe.assert_awaited_once()
     mock_poll.assert_not_awaited()

@@ -66,8 +66,8 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
         previous_support = entry.options.get("supports_own2")
         self.needs_program_detection = (
             self.schedule_program == "own 1"
-            and previous_support is True
-            and entry.options.get("own2_model_checked") is not True
+            and isinstance(previous_support, bool)
+            and entry.options.get("own2_detection_version") != 2
         )
         self.supports_own2 = None if self.needs_program_detection else previous_support
         self.client = client
@@ -231,7 +231,7 @@ class Rc30Coordinator(DataUpdateCoordinator[ScheduleSnapshot]):
                 options={
                     **entry.options,
                     "supports_own2": supported,
-                    "own2_model_checked": True,
+                    "own2_detection_version": 2,
                 },
             )
         finally:

@@ -381,12 +381,17 @@ async def test_own2_has_an_independent_42_slot_endpoint_and_never_activates_prog
         ),
     ],
 )
-async def test_own2_detection_requires_writable_metadata_but_no_selected_value(metadata, supported):
+@pytest.mark.parametrize("product_id", [76, 86])
+async def test_own2_detection_requires_writable_metadata_but_no_selected_value(
+    metadata, supported, product_id
+):
     """A metadata-only request must never select a slot or issue a bus command."""
     with aioresponses() as responses:
         responses.get(
             HOST + "/api/system/info",
-            payload={"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 86}]},
+            payload={
+                "devices": [{"type": "thermostat", "deviceID": "0x10", "productID": product_id}]
+            },
         )
         responses.get(SWITCH[:-1] + "2", payload=metadata)
         async with aiohttp.ClientSession() as session:
@@ -452,6 +457,7 @@ async def test_bank_two_waits_for_first_slot_value_without_reselecting():
     [
         {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 67}]},
         {"Devices": [{"type": "Thermostat", "device id": "0x10", "product id": 67}]},
+        {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 78}]},
         {"devices": [{"type": "thermostat", "deviceID": "0x10", "productID": 158}]},
     ],
 )

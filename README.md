@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.8.3
+# Buderus RC30 Schedule — v0.8.4
 
 Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
@@ -126,14 +126,15 @@ translations when contributing a complete new language.
 ### Program banks: own 1 / own 2
 
 As an administrator, click **Programme prüfen / Check programs** once. The check
-reads the device identity from `/api/system/info` and, on the **RC35 (product 86)**,
+reads the device identity from `/api/system/info` and, on the **ES73 (product 76)** or **RC35 (product 86)**,
 checks the readable/writable HC1 `switchtime2` endpoint. These are HTTP GETs and
-do not select a bus slot. An old positive result based on endpoint metadata alone
-is checked again on upgrade while own 1 is selected.
+do not select a bus slot. An older result is checked again on upgrade while own 1 is selected.
 
 The **RC30 (product 67)** has a single custom heating program, even when EMS-ESP
-advertises `switchtime2`. Other unconfirmed models are not offered a second
-bank. On the RC35 each bank has independent slots **00–41**. Selecting a bank
+advertises `switchtime2`. EMS-ESP dev.30 removed this entry for the RC30 and
+removed the `own 2` choice for the Moduline 400 (product 78). The integration
+also keeps both models on their single custom bank when using older firmware.
+On supported two-bank models each bank has independent slots **00–41**. Selecting a bank
 changes the integration entry's display/edit context, including other cards
 using its sensor. It does not activate a heating program.
 
