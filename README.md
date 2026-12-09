@@ -1,4 +1,4 @@
-# Buderus RC30 Schedule — v0.8.5
+# Buderus RC30 Schedule — v0.9.0
 
 Home Assistant custom integration for the **HC1, own 1 and supported own 2** switching schedules
 through **EMS-ESP32 3.9.1**. The dashboard supports local drafts and explicit,
@@ -122,6 +122,28 @@ selector lists those keys automatically. Static UI fragments are translated
 before inserting dynamic values, without modifying user data or loading external
 scripts. Missing entries retain their source text. Add matching backend JSON
 translations when contributing a complete new language.
+
+### Separate RC30 factory programs card
+
+Add **Buderus RC30 Factory Programs** to your dashboard. Select the EMS-ESP
+**Heating program** entity for the desired RC30 heating circuit. You can also
+configure the card in YAML (replace the example entity ID):
+
+```yaml
+type: custom:buderus-rc30-preset-card
+program_entity: select.thermostat_hc1_program
+language: auto
+```
+
+The card follows the program already reported in Home Assistant and displays its
+documented daytime intervals. The preview selector displays any of the eight
+factory programs locally, even without a configured entity. It never switches
+the heating program or contacts the gateway. The source is the [Buderus RC30
+operating instructions, sections 8.9–8.12](https://buderus-de-de.boschtt-documents.com/download/file/file/63032940.pdf#page=43).
+The intervals represent the factory schedule used in automatic mode.
+`own 1` is the stored custom program, edited with the weekly schedule card.
+`new` corresponds to the RC30 menu for creating a custom program and has no
+factory schedule to display.
 
 ### Program banks: own 1 / own 2
 

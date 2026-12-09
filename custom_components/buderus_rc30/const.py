@@ -17,4 +17,5 @@ FRONTEND_FILES = (
     "schedule.js",
     "rendering.js",
     "editor.js",
+    "buderus-rc30-preset-card.js",
 )

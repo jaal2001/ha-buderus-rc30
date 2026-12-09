@@ -117,9 +117,10 @@ def test_all_frontend_modules_share_the_release_cache_version():
 
     root = Path(__file__).parents[1] / "custom_components" / "buderus_rc30"
     version = json.loads((root / "manifest.json").read_text())["version"]
+    versioned_import = r'(?:from|import) "\./([^"?]+)\?v=([^"?]+)"'
     for name in FRONTEND_FILES:
         source = (root / "www" / name).read_text()
-        for imported, cached_version in re.findall(r'from "\./([^"?]+)\?v=([^"?]+)"', source):
+        for imported, cached_version in re.findall(versioned_import, source):
             assert imported in FRONTEND_FILES
             assert cached_version == version
     assert f'const CARD_VERSION = "{version}"' in (root / "www" / FRONTEND_FILES[0]).read_text()
